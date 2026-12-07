@@ -88,7 +88,8 @@
   },
   "resolutions": {
     "esbuild-plugin-vue3/esbuild": "^0.28.0",
-    "sortablejs": "^1.15.7"
+    "sortablejs": "^1.15.7",
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "lucide-static": "1.47.0"
