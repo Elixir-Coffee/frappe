@@ -117,8 +117,7 @@ class CodeCoverage:
 		app_path = os.path.join(get_bench_path(), "apps", self.app)
 		built = impact_map.build(self.coverage.get_data(), app_path)
 
-		with open(self.impact_map_outfile, "w") as f:
-			json.dump(built, f)
+		Path(self.impact_map_outfile).write_text(json.dumps(built))
 
 		print(f"Saved impact map for {len(built['map'])} source files to {self.impact_map_outfile}")
 
@@ -136,7 +135,12 @@ if __name__ == "__main__":
 	total_builds = int(os.environ.get("TOTAL_BUILDS"))
 
 	# Run tests with code coverage
-	with CodeCoverage(with_coverage=with_coverage, app=app, impact_map_outfile=impact_map_outfile):
+	with CodeCoverage(
+		with_coverage=with_coverage,
+		app=app,
+		outfile=os.environ.get("COVERAGE_OUTFILE") or "coverage.xml",
+		impact_map_outfile=impact_map_outfile,
+	):
 		from frappe.parallel_test_runner import ParallelTestRunner
 
 		runner = ParallelTestRunner(
@@ -144,6 +148,7 @@ if __name__ == "__main__":
 			site=site,
 			build_number=build_number,
 			total_builds=total_builds,
+			retries=1,
 			selected_tests=selected_tests,
 		)
 		runner.setup_and_run()

@@ -11,7 +11,6 @@ import click
 from semantic_version import Version
 
 import frappe
-import frappe.commands
 
 timestamps = {}
 app_paths = None
@@ -84,6 +83,8 @@ def bundle(
 	esbuild_target=None,
 ):
 	"""concat / minify js files"""
+	import frappe.commands
+
 	setup()
 	make_asset_dirs(hard_link=hard_link, verbose=verbose)
 
@@ -120,6 +121,8 @@ def bundle(
 
 def watch(apps=None):
 	"""watch and rebuild if necessary"""
+	import frappe.commands
+
 	setup()
 
 	command = "yarn run watch"
@@ -144,10 +147,11 @@ def watch(apps=None):
 		click.secho("The island toolchain did not install, so islands are not watched.", fg="yellow")
 	else:
 		islands = [watch_islands(script) for script in ("build-framework.js", "build-pages.js")]
+	watchers = [*islands, watch_studio_editor()]
 	try:
 		frappe.commands.popen(command, cwd=frappe_app_path, env=get_node_env())
 	finally:
-		for process in islands:
+		for process in watchers:
 			if process:
 				process.terminate()
 
@@ -173,6 +177,8 @@ def build_framework_islands(production: bool = False):
 	Raises on failure, so `bench build` fails: unlike a page island, desk draws
 	these without anyone opting in.
 	"""
+	import frappe.commands
+
 	frappe_app_path = frappe.get_app_source_path("frappe")
 	command = island_build_command("build-framework.js", production=production)
 
@@ -191,6 +197,8 @@ def build_page_islands(built_apps: list[str] | None = None):
 	what it compiles. A failure is reported and does not stop `bench build`: a
 	page island is additive, and an unbuilt one already says so on its own page.
 	"""
+	import frappe.commands
+
 	# The same reading `bench build` uses to pick its own mode.
 	development = frappe.local.conf.developer_mode or frappe._dev_server
 	command = island_build_command("build-pages.js", production=not development)
@@ -201,6 +209,35 @@ def build_page_islands(built_apps: list[str] | None = None):
 			"Every Frappe UI page shows its unbuilt state until this passes.",
 			fg="red",
 		)
+
+
+def watch_studio_editor():
+	"""Start the studio editor's vite dev server, or `None` if it cannot start.
+
+	Runs beside the esbuild watcher like the island watchers below, but only in
+	developer mode: that is the only mode in which exported apps can be edited and
+	the preview renderer loads from this server. The editor itself is then served by
+	vite on its own port; `/studio` keeps serving the last build.
+	"""
+	# The same reading `bench build` uses to pick its own mode.
+	if not (frappe.local.conf.developer_mode or frappe._dev_server):
+		return None
+
+	studio_path = frappe.get_app_source_path("frappe", "studio", "frontend")
+	if not os.path.exists(os.path.join(studio_path, "node_modules")):
+		click.secho("Studio editor dependencies are not installed; run `bench build` once.", fg="yellow")
+		return None
+
+	try:
+		return subprocess.Popen(
+			"yarn dev",
+			shell=True,
+			cwd=studio_path,
+			env=dict(os.environ, **get_node_env()),
+		)
+	except OSError as e:
+		click.secho(f"Could not watch the studio editor: {e}", fg="yellow")
+		return None
 
 
 def watch_islands(script: str):
@@ -235,7 +272,10 @@ def check_node_executable():
 
 
 def get_node_env():
-	return {"NODE_OPTIONS": f"--max_old_space_size={get_safe_max_old_space_size()}"}
+	node_options = os.environ.get("NODE_OPTIONS", "")
+	if "--max-old-space-size" not in node_options and "--max_old_space_size" not in node_options:
+		node_options = f"{node_options} --max_old_space_size={get_safe_max_old_space_size()}".strip()
+	return {"NODE_OPTIONS": node_options}
 
 
 def get_safe_max_old_space_size():

@@ -1,4 +1,9 @@
 import base64
+import contextlib
+import http.client
+import json
+import re
+import socket
 import time
 import urllib
 
@@ -13,6 +18,18 @@ from frappe.utils.pdf import get_host_url
 CDP commands documentation can be found here.
 https://chromedevtools.github.io/devtools-protocol/
 """
+
+EXTERNAL_FETCH_SECONDS = 30
+EXTERNAL_STALL_SECONDS = 10
+EXTERNAL_REQUEST_HEADERS_SKIPPED = ("accept-encoding", "connection", "content-length", "cookie", "host")
+EXTERNAL_RESPONSE_HEADERS_SKIPPED = (
+	"connection",
+	"content-encoding",
+	"content-length",
+	"keep-alive",
+	"set-cookie",
+	"transfer-encoding",
+)
 
 
 def read_blob_for_url(clean_path: str, fid: str | None = None) -> tuple[str, str] | None:
@@ -37,33 +54,40 @@ def read_blob_for_url(clean_path: str, fid: str | None = None) -> tuple[str, str
 	return content, served_type(filename, blob.mime_type)[0]
 
 
+def read_file_for_url(clean_path: str, fid: str | None = None) -> tuple[str, str] | None:
+	"""Return the base64 body and Content-Type of a File the session user can
+	read whose ``file_url`` is this path, else None."""
+	if not clean_path or not (file := find_file_by_url("/" + clean_path, name=fid)):
+		return None
+	try:
+		content = file.get_content(encodings=[])
+	except FileNotFoundError:
+		return None
+	except Exception:
+		frappe.log_error(title="PDF Generator could not read a stored file")
+		return None
+	return base64.b64encode(frappe.safe_encode(content)).decode(), served_type(
+		file.file_name or clean_path, None
+	)[0]
+
+
 def resolve_intercepted_public_path(clean_path: str, query_params: dict | None = None) -> tuple[str, bool]:
 	"""Resolve a same-host resource intercepted during PDF generation and report
 	whether it stays inside the site's servable tree.
 
 	Returns ``(final_system_path, is_safe)``. Three trees are servable:
 
-	- ``assets/…``        -> the bench ``sites/assets`` tree
-	- ``private/files/…`` -> the site's ``private/files`` tree, gated on the session
-	                         user's read permission for the backing File (upstream)
-	- everything else     -> anywhere under the site's ``public/`` root (fork)
+	- ``assets/...``        -> the bench ``sites/assets`` tree
+	- ``private/files/...`` -> the site's ``private/files`` tree, gated on the session
+	                         user's read permission for the backing File
+	- everything else     -> anywhere under the site's ``public/`` root
 
-	PR-Foundry/framework#83 (fork patch) — the non-asset branch previously
-	required the path under ``public/files`` (native Frappe uploads). Apps that
-	serve public files from another sub-tree — notably ``dfp_external_storage``,
-	which rewrites external-storage File urls to ``/file/<name>/<filename>`` —
-	fell outside that and were hard-blocked (``Fetch.failRequest``). A blocked
-	sub-resource aborts the headless print and surfaces as ``KeyError: 'result'``
-	in ``get_pdf_stream_id``, so e.g. a POS invoice embedding a webshop product
-	image never emails. Widening the boundary to the whole ``public/`` root lets
-	those render (or fall through to an HTTP fetch) while still blocking
-	path-traversal escapes outside ``public/`` / ``assets/`` / ``private/files/``.
-
-	The ``private/files/`` branch is upstream's (frappe ``182e1277``, which also
-	re-homed this module from ``frappe.utils.pdf_generator`` to
-	``frappe.utils.chromium``); it is preserved verbatim so an unreadable private
-	file stays denied. Upstream-owned line — re-verify after any frappe sync.
-	Guarded by ``client_app.tests.test_pdf_generator_public_path``.
+	PR-Foundry/framework#83 — apps that serve public files from a sub-tree other than
+	``public/files`` (notably ``dfp_external_storage``, whose File urls are
+	``/file/<name>/<filename>``) must stay servable. Upstream's rewrite (2026-12 sync)
+	now widens to the whole ``public/`` root itself; this helper is kept as the single
+	resolver for ``read_local_resource`` and the interceptor so both agree on the tree,
+	and so ``client_app.tests.test_pdf_generator_public_path`` keeps guarding it.
 	"""
 	import os
 
@@ -76,8 +100,8 @@ def resolve_intercepted_public_path(clean_path: str, query_params: dict | None =
 		return final_system_path, os.path.commonpath([final_system_path, base]) == base
 
 	if clean_path.startswith("private/files/"):
-		# Upstream: private files are servable, but only to a user who may read the
-		# backing File. Mirrors frappe.utils.response.download_private_file.
+		# Private files are servable, but only to a user who may read the backing File.
+		# Mirrors frappe.utils.response.download_private_file.
 		base = os.path.realpath(frappe.utils.get_site_path("private/files"))
 		final_system_path = os.path.realpath(os.path.join(base, clean_path.removeprefix("private/files/")))
 		can_read = False
@@ -102,22 +126,15 @@ def classify_intercepted_path(clean_path: str, query_params: dict | None = None)
 
 	- ``serve``:    resolves inside the servable tree AND is a real file -> read + fulfill
 	- ``block``:    resolves OUTSIDE the tree (path-traversal escape)     -> Fetch.failRequest
-	- ``continue``: inside the tree but NOT a servable file — a directory
-	                (e.g. the ``public/`` root itself) or a missing file  -> Fetch.continueRequest
+	- ``continue``: inside the tree but NOT a servable file (a directory or a missing
+	                file) -> Fetch.continueRequest, unless a stored blob / File row serves it
 
-	PR-Foundry/framework#88 (fork patch) — ``resolve_intercepted_public_path`` reports
-	``is_safe=True`` for anything under the site ``public/`` tree, INCLUDING the
-	``public/`` root directory and any url resolving to a directory / missing file.
-	``frappe.read_file`` then ``open()``s a directory (``IsADirectoryError``) or a
-	missing path (``FileNotFoundError``) INSIDE the CDP listener thread, killing the
-	listener; the render future never resolves and the whole ``get_pdf`` hangs — and
-	in a request context it hangs holding that request's DB locks (the Sales Invoice
-	naming-series ``tabSeries`` FOR UPDATE lock), 1205-timing-out concurrent invoicing
-	(prod 2026-07-16). A directory/missing path must be handled as ``continue`` (let
-	Chrome fetch it normally); hard-failing it instead aborts the headless page load
-	and surfaces as ``KeyError: 'result'`` in ``get_pdf_stream_id`` — the exact failure
-	the widened-``public/`` patch (framework#83) was added to avoid. Upstream-owned —
-	re-verify after any frappe sync. Guarded by
+	PR-Foundry/framework#88 — a directory/missing path inside ``public/`` must not be
+	hard-failed: that aborts the headless page load (``KeyError: 'result'`` in
+	``get_pdf_stream_id``), and a directory read inside the CDP listener thread used to
+	hang the whole render holding the request's DB locks. Upstream's rewrite fails
+	every unresolved in-tree path, so the interceptor re-applies this trichotomy.
+	Re-verify after any frappe sync. Guarded by
 	``client_app.tests.test_pdf_generator_public_path``.
 	"""
 	import os
@@ -133,17 +150,12 @@ def classify_intercepted_path(clean_path: str, query_params: dict | None = None)
 def _extract_stream_id(future) -> str:
 	"""Pull the ``Page.printToPDF`` stream handle out of the resolved CDP future.
 
-	PR-Foundry/framework#90 (fork patch) — the ASYNC printToPDF future (used for
-	non-dynamic header/footer pages) can resolve with a CDP **error** (or otherwise
-	no ``result``) instead of a stream — e.g. a near-empty header page (no letter
-	head) or a CDP hiccup under concurrent renders. The original
-	``future["result"]["stream"]`` then crashed the WHOLE render with a bare,
-	undiagnosable ``KeyError: 'result'`` (prod 2026-07-16: POS invoice-email PDFs
-	never rendered). This raises a clear, catchable ``ValueError`` carrying the CDP
-	response instead — mirroring the guard the synchronous ``generate_pdf`` path
-	already has — so ``browser.py`` can fall back to the sync render. Upstream-owned
-	— re-verify after any frappe sync. Guarded by
-	``client_app.tests.test_pdf_generator_public_path``.
+	PR-Foundry/framework#90 — the ASYNC printToPDF future (non-dynamic header/footer
+	pages) can resolve with a CDP **error** (or no ``result``) instead of a stream. The
+	bare ``future["result"]["stream"]`` then crashed the WHOLE render with an
+	undiagnosable ``KeyError: 'result'``. This raises a clear, catchable ``ValueError``
+	so ``browser.py`` can fall back to the sync render. Re-verify after any frappe sync.
+	Guarded by ``client_app.tests.test_pdf_generator_public_path``.
 	"""
 	if not isinstance(future, dict) or "result" not in future:
 		raise ValueError(f"Page.printToPDF returned no result: {future!r}")
@@ -153,6 +165,204 @@ def _extract_stream_id(future) -> str:
 	return result["stream"]
 
 
+def read_local_resource(url: str) -> tuple[str, str | None] | None:
+	"""Return the base64 body and Content-Type of a site URL the session user may
+	read from disk or blob storage, else None."""
+	import os
+
+	if "\0" in urllib.parse.unquote(url):
+		return None
+
+	parsed = urllib.parse.urlparse(url)
+	clean_path = urllib.parse.unquote(parsed.path).lstrip("/")
+	query_params = urllib.parse.parse_qs(parsed.query)
+
+	final_system_path, is_safe = resolve_intercepted_public_path(clean_path, query_params)
+
+	if is_safe and os.path.isfile(final_system_path):
+		# Backstop (framework#88): a read error must NEVER escape the CDP listener thread,
+		# which would kill it and hang the whole render with the request's DB locks held.
+		try:
+			content = frappe.read_file(final_system_path, as_base64=True)
+		except Exception:
+			frappe.log_error(
+				title="PDF Generator: sub-resource read failed",
+				message=f"path {clean_path} -> {final_system_path}\n{frappe.get_traceback()}",
+			)
+			return None
+		if content:
+			# write logic to handle all file types as required
+			return content, "image/svg+xml" if clean_path.endswith(".svg") else None
+	elif stored := read_blob_for_url(clean_path, query_params.get("fid", [None])[0]):
+		# not on disk: a blob on another driver, or a v1 file relocated into a blob
+		return stored
+	elif stored := read_file_for_url(clean_path, query_params.get("fid", [None])[0]):
+		return stored
+	elif clean_path:
+		frappe.log_error(
+			title="Attempted Unauthorized File Access in PDF Generator",
+			message=f"Blocked access to: {clean_path} \nResolved Path to: {final_system_path}",
+		)
+	return None
+
+
+HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+
+
+def get_origin(url: str) -> str:
+	"""Origin of a network request URL as Chromium reports it, which is already canonical (punycode, no default port)."""
+	parts = urllib.parse.urlsplit(url)
+	return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+
+
+def allows_internal_print_urls() -> bool:
+	return bool(frappe.get_common_site_config(cached=True).get("allow_internal_print_urls"))
+
+
+def get_browser_context_params() -> dict:
+	params = {"disposeOnDetach": True}
+	if not allows_internal_print_urls():
+		# Fetch interception answers every request the page needs, so the browser gets no network of its own.
+		params.update(proxyServer="http://127.0.0.1:1", proxyBypassList="<-loopback>")
+	return params
+
+
+def read_external_resource(
+	url: str,
+	max_size: int,
+	headers: dict | None = None,
+	return_redirects: bool = False,
+	method: str = "GET",
+	data: bytes | None = None,
+) -> tuple[bytes, dict, int] | None:
+	"""Read a URL through the guarded session, which checks every redirect and the connected
+	address, within one time and size budget. Return its body, headers and status, else None.
+	With `return_redirects`, a redirect comes back unfollowed for the caller to request."""
+	from concurrent.futures import ThreadPoolExecutor
+
+	deadline = time.monotonic() + EXTERNAL_FETCH_SECONDS
+	connections = []
+	executor = ThreadPoolExecutor(max_workers=1)
+	reading = executor.submit(
+		_fetch_external_resource,
+		url,
+		max_size,
+		headers,
+		return_redirects,
+		method,
+		data,
+		deadline,
+		connections,
+	)
+	executor.shutdown(wait=False)
+	try:
+		return reading.result(timeout=EXTERNAL_FETCH_SECONDS)
+	except TimeoutError:
+		for connection in connections:
+			with contextlib.suppress(OSError):
+				connection.shutdown(socket.SHUT_RDWR)
+		return None
+
+
+def _track_connections(adapter, connections: list, deadline: float) -> None:
+	"""Keep a copy of each socket so the deadline can end a blocked read. A copy, because
+	TLS takes over the original socket object."""
+
+	def tracked(pool_class):
+		class TrackedConnection(pool_class.ConnectionCls):
+			def _new_conn(self):
+				sock = super()._new_conn()
+				connections.append(sock.dup())
+				if time.monotonic() > deadline:
+					sock.close()
+					raise TimeoutError
+				return sock
+
+		return type(pool_class.__name__, (pool_class,), {"ConnectionCls": TrackedConnection})
+
+	pool_classes = adapter.poolmanager.pool_classes_by_scheme
+	adapter.poolmanager.pool_classes_by_scheme = {
+		scheme: tracked(pool_class) for scheme, pool_class in pool_classes.items()
+	}
+
+
+def _fetch_external_resource(
+	url: str,
+	max_size: int,
+	headers: dict | None,
+	return_redirects: bool,
+	method: str,
+	data: bytes | None,
+	deadline: float,
+	connections: list,
+) -> tuple[bytes, dict, int] | None:
+	import zlib
+
+	import requests
+	import urllib3
+	from requests.adapters import Retry
+
+	from frappe.utils.safe_exec import BlockedRequest, get_safe_request_session
+
+	content = bytearray()
+	try:
+		with get_safe_request_session() as session:
+			for adapter in set(session.adapters.values()):
+				adapter.max_retries = Retry(total=0, read=False)
+				_track_connections(adapter, connections, deadline)
+			for _hop in range(session.max_redirects + 1):
+				with session.request(
+					method,
+					url,
+					data=data,
+					headers={**(headers or {}), "Accept-Encoding": "identity"},
+					timeout=min(deadline - time.monotonic(), EXTERNAL_STALL_SECONDS),
+					stream=True,
+					allow_redirects=False,
+				) as response:
+					if redirect_url := session.get_redirect_target(response):
+						if return_redirects:
+							return b"", response.headers, response.status_code
+						url = urllib.parse.urljoin(url, redirect_url)
+						continue
+					response.raise_for_status()
+					# urllib3 has no read1 before 2.2, and read() can go past the size limit
+					has_read1 = hasattr(response.raw, "read1")
+					read1 = response.raw.read1 if has_read1 else response.raw._fp.read1
+					while chunk := read1(65536):
+						content += chunk
+						if len(content) > max_size or time.monotonic() > deadline:
+							return None
+					# without its read1, urllib3 doesn't notice a cut-off file
+					if not has_read1 and response.raw.length_remaining not in (None, len(content)):
+						return None
+					encoding = response.headers.get("Content-Encoding", "identity").lower()
+					if encoding == "gzip":
+						decoder = zlib.decompressobj(zlib.MAX_WBITS | 16)
+						content = decoder.decompress(bytes(content), max_size + 1)
+						if not decoder.eof or decoder.unused_data:
+							return None
+					elif encoding != "identity":
+						return None
+					if len(content) > max_size:
+						return None
+					return bytes(content), response.headers, response.status_code
+	except (
+		requests.RequestException,
+		urllib3.exceptions.HTTPError,
+		http.client.HTTPException,
+		BlockedRequest,
+		OSError,
+		OverflowError,
+		ValueError,
+		zlib.error,
+	):
+		return None
+	finally:
+		for connection in connections:
+			connection.close()
+
+
 class Page:
 	def __init__(self, session, browser_context_id, page_type):
 		self.session = session
@@ -160,7 +370,7 @@ class Page:
 			"Target.createTarget", {"url": "", "browserContextId": browser_context_id}
 		)
 		if error:
-			frappe.log_error(title="Error creating new page:", message=f"{error}")
+			raise RuntimeError(f"Error creating new page: {error}")
 
 		self.target_id = result["targetId"]
 		self.type = page_type
@@ -178,10 +388,73 @@ class Page:
 		self.block_external_requests = False
 
 	# TODO: make send to return future and don't wait for it by default.
-	def send(self, method, params=None, return_future=False):
+	def send(self, method, params=None, return_future=False, timeout=None):
 		if params is None:
 			params = {}
+		if timeout:
+			return self.session.send(method, params, self.session_id, return_future, timeout=timeout)
 		return self.session.send(method, params, self.session_id, return_future)
+
+	def fulfill_external_request(self, request_id: str, request: dict) -> None:
+		from frappe.core.api.file import get_max_file_size
+
+		def fail_request():
+			self.send(
+				"Fetch.failRequest",
+				{"requestId": request_id, "errorReason": "AccessDenied"},
+				return_future=True,
+			)
+
+		def send_resource(read):
+			if read.cancelled():
+				return
+			try:
+				resource = read.result()
+			except Exception:
+				# an unanswered request holds the page until its load timeout
+				fail_request()
+				frappe.log_error(title="PDF Generator could not load an external file")
+				return
+			if not resource:
+				fail_request()
+				return
+			content, headers, status_code = resource
+			self.send(
+				"Fetch.fulfillRequest",
+				{
+					"requestId": request_id,
+					"responseCode": status_code,
+					"responseHeaders": [
+						{"name": name, "value": value}
+						for name, value in headers.items()
+						if name.lower() not in EXTERNAL_RESPONSE_HEADERS_SKIPPED
+					],
+					"body": base64.b64encode(content).decode(),
+				},
+				return_future=True,
+			)
+
+		post_data = request.get("postData")
+		if request.get("hasPostData") and post_data is None:
+			fail_request()
+			return
+
+		headers = {
+			name: value
+			for name, value in request.get("headers", {}).items()
+			if name.lower() not in EXTERNAL_REQUEST_HEADERS_SKIPPED
+		}
+		# reading on the CDP reader would stall every page event behind one slow host
+		self.session.loop.run_in_executor(
+			None,
+			read_external_resource,
+			request["url"],
+			get_max_file_size(),
+			headers,
+			True,
+			request["method"],
+			post_data.encode() if post_data is not None else None,
+		).add_done_callback(send_resource)
 
 	def get_frame_id_on_demand(self):
 		if self.frame_id:
@@ -245,11 +518,13 @@ class Page:
 		)
 
 		# Enable request interception for the specified URL pattern
-		self.session.send("Fetch.enable", {"patterns": [{"urlPattern": url_pattern}]})
+		self.send("Fetch.enable", {"patterns": [{"urlPattern": url_pattern}]})
 
 		def intercept_and_fulfill():
 			self.session.wait_for_event(event)
-			self.session.send(
+			if not event[1].done() or event[1].cancelled():
+				raise RuntimeError("Timed out waiting for the page navigation request")
+			self.send(
 				"Fetch.fulfillRequest",
 				{"requestId": event[1].result(), "responseCode": 200},
 				return_future=True,
@@ -257,6 +532,18 @@ class Page:
 			self.session.remove_listener("Fetch.requestPaused", event)
 
 		return intercept_and_fulfill
+
+	def _in_tree_unservable(self, url: str, params: dict) -> bool:
+		"""True for a sub-resource whose path is inside the servable tree but is not a
+		servable file (a directory or a missing file): it falls through to
+		``Fetch.continueRequest`` instead of aborting the render (PR-Foundry/framework#88).
+		The site-root navigation checks stay as upstream has them: only a non-empty
+		path can qualify, and a path outside the tree is still blocked."""
+		parsed = urllib.parse.urlparse(url)
+		clean_path = urllib.parse.unquote(parsed.path).lstrip("/")
+		if not clean_path or "\0" in clean_path:
+			return False
+		return classify_intercepted_path(clean_path, urllib.parse.parse_qs(parsed.query))[1] == "continue"
 
 	def intercept_request_for_local_resources(self, url_pattern="*"):
 		"""Starts intercepting network requests for the given target_id and URL pattern."""
@@ -270,77 +557,43 @@ class Page:
 				url = params["request"]["url"]
 
 				if isinstance(url, str) and url.startswith(get_host_url()):
-					parsed = urllib.parse.urlparse(url)
-					clean_path = urllib.parse.unquote(parsed.path).lstrip("/")
-					query_params = urllib.parse.parse_qs(parsed.query)
-
-					action_path, action = classify_intercepted_path(clean_path, query_params)
-
-					if action == "serve":
-						content = None
-						try:
-							content = frappe.read_file(action_path, as_base64=True)
-						except Exception:
-							# Backstop: a read error must NEVER escape the CDP listener
-							# thread — that kills the listener and hangs the whole render
-							# with the request's DB locks held (framework#88). Log and
-							# fall through to continueRequest below.
-							frappe.log_error(
-								title="PDF Generator: sub-resource read failed",
-								message=f"path {clean_path} -> {action_path}\n{frappe.get_traceback()}",
-							)
-						response_headers = []
-						# write logic to handle all file types as required
-						if clean_path.endswith(".svg"):
-							response_headers.append({"name": "Content-Type", "value": "image/svg+xml"})
-						if content:
-							self.session.send(
-								"Fetch.fulfillRequest",
-								{
-									"requestId": data["request_id"],
-									"responseCode": 200,  # actually hande the response code from the request
-									"responseHeaders": response_headers,
-									"body": content,
-								},
-								return_future=True,
-							)
-							return
-					elif action == "block":
-						self.session.send(
-							"Fetch.failRequest",
-							{"requestId": data["request_id"], "errorReason": "AccessDenied"},
-							return_future=True,
-						)
-						frappe.log_error(
-							title="Attempted Unauthorized File Access in PDF Generator",
-							message=f"Blocked access to: {clean_path} \nResolved Path to: {action_path}",
-						)
-						return
-					# action == "continue" (directory / missing / non-file inside the tree):
-					# try a stored blob first (upstream), else fall through to
-					# Fetch.continueRequest below (framework#88).
-					elif stored := read_blob_for_url(clean_path, query_params.get("fid", [None])[0]):
-						# not on disk: a blob on another driver, or a v1 file relocated into a blob
-						content, content_type = stored
-						self.session.send(
+					if resource := read_local_resource(url):
+						content, content_type = resource
+						self.send(
 							"Fetch.fulfillRequest",
 							{
 								"requestId": data["request_id"],
 								"responseCode": 200,
-								"responseHeaders": [{"name": "Content-Type", "value": content_type}],
+								"responseHeaders": [{"name": "Content-Type", "value": content_type}]
+								if content_type
+								else [],
 								"body": content,
 							},
 							return_future=True,
 						)
 						return
+					elif (
+						urllib.parse.urlparse(url).path.lstrip("/")
+						or params.get("resourceType") != "Document"
+						or params.get("frameId") != self.frame_id
+					) and not self._in_tree_unservable(url, params):
+						self.send(
+							"Fetch.failRequest",
+							{"requestId": data["request_id"], "errorReason": "AccessDenied"},
+							return_future=True,
+						)
+						return
 				elif self.block_external_requests:
-					self.session.send(
+					self.send(
 						"Fetch.failRequest",
 						{"requestId": data["request_id"], "errorReason": "BlockedByClient"},
 						return_future=True,
 					)
 					return
-				self.session.send(
+				elif url.startswith(("http://", "https://")) and not allows_internal_print_urls():
+					self.fulfill_external_request(data["request_id"], params["request"])
+					return
+				self.send(
 					"Fetch.continueRequest",
 					{"requestId": data["request_id"]},
 					return_future=True,
@@ -348,11 +601,41 @@ class Page:
 
 		# Start listening for requestPaused event
 		self.session.start_listener(
-			"Fetch.requestPaused", on_request_paused_event, self.session_id, self.target_id, self.frame_id
+			"Fetch.requestPaused", on_request_paused_event, self.session_id, self.target_id
 		)
 
 		# Enable request interception for the specified URL pattern
-		self.session.send("Fetch.enable", {"patterns": [{"urlPattern": url_pattern}]})
+		self.send("Fetch.enable", {"patterns": [{"urlPattern": url_pattern}]})
+
+	def set_extra_headers_for_origin(self, url, headers):
+		"""Add `headers` to requests for `url`'s origin, as Chromium parses it; requests to other
+		origins continue without them. A URL without an origin, such as `data:`, gets none."""
+		for name, value in headers.items():
+			if not HEADER_NAME.fullmatch(name) or any(c in str(value) for c in "\r\n\0"):
+				raise ValueError(f"Invalid HTTP header: {name}")
+		result, error = self.send("Runtime.evaluate", {"expression": f"new URL({json.dumps(url)}).origin"})
+		if error or "exceptionDetails" in result:
+			raise ValueError(f"Invalid URL: {url}")
+		page_origin = result["result"]["value"]
+		header_names = {name.lower() for name in headers}
+
+		def on_request_paused_event(future, response):
+			params = response.get("params") or {}
+			request = params.get("request") or {}
+			continue_params = {"requestId": params["requestId"]}
+			if get_origin(request.get("url", "")) == page_origin:
+				request_headers = [
+					{"name": name, "value": value}
+					for name, value in (request.get("headers") or {}).items()
+					if name.lower() not in header_names
+				]
+				continue_params["headers"] = request_headers + [
+					{"name": name, "value": str(value)} for name, value in headers.items()
+				]
+			self.send("Fetch.continueRequest", continue_params, return_future=True)
+
+		self.session.start_listener("Fetch.requestPaused", on_request_paused_event, self.session_id)
+		self.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
 
 	def set_tab_url(self, url):
 		"""Navigate to a URL and fulfill the request with status code 200."""
@@ -370,13 +653,18 @@ class Page:
 
 		self.wait_for_navigate = wait_for_navigate
 
-	def navigate(self, url, wait_for=None):
-		"""Really load a URL and wait for render (vs set_tab_url's empty-body stub)."""
+	def navigate(self, url, wait_for=None, timeout=None):
+		"""Really load a URL and wait for render (vs set_tab_url's empty-body stub).
+		With `timeout`, loading and rendering share that many seconds."""
+		deadline = time.monotonic() + (timeout or 0)
 		wait_start = self.wait_for_load(wait_for=wait_for or ["load", "DOMContentLoaded", "networkIdle"])
-		_result, error = self.send("Page.navigate", {"url": url})
+		_result, error = self.send("Page.navigate", {"url": url}, timeout=timeout)
 		if error:
 			raise RuntimeError(f"Error navigating to URL: {error}")
-		wait_start()
+		if timeout:
+			wait_start(max(deadline - time.monotonic(), 0))
+		else:
+			wait_start()
 
 	def evaluate(self, expression, await_promise=False):
 		self.send("Runtime.enable")
@@ -432,8 +720,8 @@ class Page:
 			"Page.lifecycleEvent", on_lifecycle_event, self.session_id, self.target_id, self.frame_id
 		)
 
-		def start_wait():
-			self.session.wait_for_event(event, timeout)
+		def start_wait(wait_timeout=timeout):
+			self.session.wait_for_event(event, wait_timeout)
 			self.session.remove_listener("Page.lifecycleEvent", event)
 
 		return start_wait
@@ -534,14 +822,31 @@ class Page:
 		if error:
 			raise RuntimeError(f"Error setting device metrics: {error}")
 
-	def capture_screenshot(self, image_format="jpeg", quality=30):
-		"""Screenshot the current viewport; returns raw image bytes."""
-		params = {"format": image_format, "captureBeyondViewport": False}
+	def get_content_width(self):
+		result = self.evaluate("document.documentElement.scrollWidth")
+		return (result or {}).get("result", {}).get("value") or 0
+
+	def get_content_height(self):
+		result = self.evaluate(
+			"""(() => {
+				const style = document.createElement("style");
+				style.textContent = "html, body, .print-format { height: auto !important; min-height: 0 !important; }";
+				document.head.appendChild(style);
+				return document.documentElement.scrollHeight;
+			})()"""
+		)
+		return (result or {}).get("result", {}).get("value") or 0
+
+	def capture_screenshot(self, image_format="jpeg", quality=30, clip=None):
+		"""Screenshot the current viewport, or the `clip` rectangle beyond it; returns raw image bytes."""
+		params = {"format": image_format, "captureBeyondViewport": bool(clip)}
+		if clip:
+			params["clip"] = clip
 		if image_format in ("jpeg", "webp"):  # quality is only valid for lossy formats
 			params["quality"] = quality
 		result, error = self.send("Page.captureScreenshot", params)
-		if error:
-			raise RuntimeError(f"Error capturing screenshot: {error}")
+		if error or not result.get("data"):
+			raise RuntimeError(f"Error capturing screenshot: {error or 'no image data'}")
 		return base64.b64decode(result["data"])
 
 	def generate_pdf(self, wait_for_pdf=True, raw=False):
@@ -560,6 +865,8 @@ class Page:
 	def get_pdf_stream_id(self):
 		# wait for the send task to complete; its result is the response future
 		self.session.wait_for_event(self.wait_for_pdf)
+		if not self.wait_for_pdf.done() or self.wait_for_pdf.cancelled():
+			raise RuntimeError("Timed out sending Page.printToPDF")
 		response_future = self.wait_for_pdf.result()
 		# the task resolves when the command is *sent*, so also wait for the
 		# Page.printToPDF response before reading the stream handle
@@ -608,7 +915,7 @@ class Page:
 		return PdfReader(BytesIO(pdf_data))
 
 	def close(self):
-		self.session.send("Fetch.disable")
+		self.send("Fetch.disable")
 		_result, error = self.send("Target.closeTarget", {"targetId": self.target_id})
 		if error:
 			raise RuntimeError(f"Error closing target: {error}")

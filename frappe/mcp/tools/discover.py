@@ -2,7 +2,7 @@
 # License: MIT. See LICENSE
 """Discover site metadata through Frappe's existing API discovery handlers."""
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated
 
 from pydantic import Field
 
@@ -16,15 +16,19 @@ if TYPE_CHECKING:
 
 LAYOUT_FIELDTYPES = NO_VALUE_FIELDS - {"Table", "Table MultiSelect"}
 PERMISSION_TYPES = ("read", "write", "create", "delete", "submit", "cancel", "amend")
+DEPENDS_ON_PROPERTIES = ("depends_on", "mandatory_depends_on", "read_only_depends_on")
 SEARCH_LIMIT = 50
 
 
+SearchText = Annotated[str, Field(min_length=1)]
+
+
 class SearchDoctypesArguments(ToolArguments):
-	query: str | None = Field(default=None, min_length=1)
-	module: str | None = Field(default=None, min_length=1)
+	query: SearchText | Annotated[list[SearchText], Field(min_length=1)] | None = None
+	limit: int = Field(default=SEARCH_LIMIT, ge=1)
 
 
-class DoctypeArguments(ToolArguments):
+class GetDoctypeSchemaArguments(ToolArguments):
 	doctype: str = Field(min_length=1)
 
 
@@ -32,26 +36,25 @@ class SearchMethodsArguments(ToolArguments):
 	query: str = Field(min_length=1)
 
 
-class MethodSchemaArguments(ToolArguments):
+class GetMethodSchemaArguments(ToolArguments):
 	method: str = Field(min_length=1)
+	doctype: str | None = Field(default=None, min_length=1)
 
 
-class DocumentMethodSchemaArguments(DoctypeArguments):
-	method: str = Field(min_length=1)
+class ListDocumentMethodsArguments(ToolArguments):
+	doctype: str = Field(min_length=1)
 
 
-def search_doctypes(query: str | None = None, module: str | None = None) -> list[dict]:
-	filters = {"istable": 0}
-	if query is not None:
-		filters["name"] = ("like", f"%{query}%")
-	if module is not None:
-		filters["module"] = module
+def search_doctypes(query: str | list[str] | None = None, limit: int = SEARCH_LIMIT) -> list[str]:
+	if isinstance(query, str):
+		query = [query]
 	return frappe.get_all(
 		"DocType",
-		filters=filters,
-		fields=["name", "module", "issingle", "is_submittable"],
+		filters={"istable": 0},
+		or_filters=[("name", "like", f"%{text}%") for text in query or ()],
+		pluck="name",
 		order_by="name",
-		limit=SEARCH_LIMIT,
+		limit=limit,
 	)
 
 
@@ -59,7 +62,9 @@ def search_methods(query: str) -> list[dict]:
 	return [without(entry, "type") for entry in discovery.search(query)["results"]]
 
 
-def method_schema(method: str) -> dict:
+def method_schema(method: str, doctype: str | None = None) -> dict:
+	if doctype is not None:
+		return without(discovery.doctype_method(doctype, method), "type", "kind", "doctype", "method")
 	return without(discovery.method(method), "type", "kind")
 
 
@@ -67,10 +72,6 @@ def document_methods(doctype: str) -> list[dict]:
 	return [
 		without(entry, "type", "kind", "doctype") for entry in discovery.doctype_methods(doctype)["methods"]
 	]
-
-
-def document_method_schema(doctype: str, method: str) -> dict:
-	return without(discovery.doctype_method(doctype, method), "type", "kind", "doctype", "method")
 
 
 def doctype_schema(doctype: str) -> dict:
@@ -81,7 +82,11 @@ def doctype_schema(doctype: str) -> dict:
 		"is_single": bool(meta.issingle),
 		"is_child_table": bool(meta.istable),
 		"title_field": meta.title_field,
-		"fields": [field_schema(field) for field in meta.fields if field.fieldtype not in LAYOUT_FIELDTYPES],
+		"fields": [
+			field_schema(field, meta.is_submittable)
+			for field in meta.fields
+			if field.fieldtype not in LAYOUT_FIELDTYPES
+		],
 		"permissions": {
 			# The return value is exposed as metadata, not used to authorize an operation.
 			# nosemgrep: frappe-semgrep-rules.rules.unchecked-frappe-permission-call
@@ -92,7 +97,7 @@ def doctype_schema(doctype: str) -> dict:
 	return result
 
 
-def field_schema(field: "DocField") -> dict:
+def field_schema(field: "DocField", is_submittable: bool = False) -> dict:
 	result = {
 		"fieldname": field.fieldname,
 		"fieldtype": field.fieldtype,
@@ -102,6 +107,11 @@ def field_schema(field: "DocField") -> dict:
 		"read_only": bool(field.read_only),
 		"permlevel": field.permlevel or 0,
 	}
+	if is_submittable and field.allow_on_submit:
+		result["allow_on_submit"] = True
+	for prop in DEPENDS_ON_PROPERTIES:
+		if expression := field.get(prop):
+			result[prop] = expression
 	return {key: value for key, value in result.items() if value is not None}
 
 
@@ -111,7 +121,10 @@ def without(data: dict, *keys: str) -> dict:
 
 SEARCH_DOCTYPES = Tool(
 	name="search_doctypes",
-	description="Search DocTypes by name or module. Returns up to 50, without child tables.",
+	description=(
+		"Search DocType names that contain the query string, or any of a list of them. "
+		"Returns up to limit names (default 50), without child tables."
+	),
 	arguments=SearchDoctypesArguments,
 	handler=search_doctypes,
 	annotations={"readOnlyHint": True},
@@ -119,8 +132,12 @@ SEARCH_DOCTYPES = Tool(
 
 GET_DOCTYPE_SCHEMA = Tool(
 	name="get_doctype_schema",
-	description="Get fields and permissions of a DocType.",
-	arguments=DoctypeArguments,
+	description=(
+		"Get fields and permissions of a DocType. Respect the depends_on, mandatory_depends_on and "
+		"read_only_depends_on rules of the fields: the desk UI evaluates them, but the server does not, "
+		"so check them yourself before you write."
+	),
+	arguments=GetDoctypeSchemaArguments,
 	handler=doctype_schema,
 	annotations={"readOnlyHint": True},
 )
@@ -135,8 +152,10 @@ SEARCH_METHODS = Tool(
 
 GET_METHOD_SCHEMA = Tool(
 	name="get_method_schema",
-	description="Get arguments and docstring of a whitelisted method.",
-	arguments=MethodSchemaArguments,
+	description=(
+		"Get arguments and docstring of a whitelisted method by dotted path, or by method name with doctype."
+	),
+	arguments=GetMethodSchemaArguments,
 	handler=method_schema,
 	annotations={"readOnlyHint": True},
 )
@@ -144,15 +163,7 @@ GET_METHOD_SCHEMA = Tool(
 LIST_DOCUMENT_METHODS = Tool(
 	name="list_document_methods",
 	description="List whitelisted document methods of a DocType.",
-	arguments=DoctypeArguments,
+	arguments=ListDocumentMethodsArguments,
 	handler=document_methods,
-	annotations={"readOnlyHint": True},
-)
-
-GET_DOCUMENT_METHOD_SCHEMA = Tool(
-	name="get_document_method_schema",
-	description="Get arguments and docstring of a whitelisted document method.",
-	arguments=DocumentMethodSchemaArguments,
-	handler=document_method_schema,
 	annotations={"readOnlyHint": True},
 )

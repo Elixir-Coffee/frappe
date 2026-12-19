@@ -17,6 +17,7 @@ from frappe.desk.doctype.kanban_board.kanban_board import (
 	update_order_for_single_card,
 )
 from frappe.tests import IntegrationTestCase
+from frappe.utils import get_user_by_email
 
 
 def _decompress_kanban_cards(cards):
@@ -181,6 +182,24 @@ class TestKanbanBoard(IntegrationTestCase):
 		self.assertNotIn(missing, saved_order)
 		self.assertEqual(updated, [])
 
+	def test_update_order_keeps_value_changed_outside_board(self):
+		frappe.db.set_value("Kanban Board", self.board_name, "private", 0)
+		self.addCleanup(frappe.db.set_value, "Kanban Board", self.board_name, "private", 1)
+		user = create_user("kanban_order_user@example.com", "Desk User")
+		frappe.db.set_value("ToDo", self.todos[0], {"allocated_to": user.name, "status": "Closed"})
+		self.addCleanup(frappe.db.set_value, "ToDo", self.todos[0], "allocated_to", None)
+
+		with self.set_user(user.name):
+			board, updated = update_order(
+				self.board_name,
+				frappe.as_json({"Open": self.todos[:3], "Closed": self.todos[3:]}),
+			)
+
+		self.assertEqual(frappe.db.get_value("ToDo", self.todos[0], "status"), "Closed")
+		saved_order, _ = get_kanban_column_order_and_index(board, "Open")
+		self.assertEqual(saved_order, self.todos[1:3])
+		self.assertEqual(updated, [])
+
 	def test_get_kanban_board_data(self):
 		frappe.local.form_dict = frappe._dict(
 			{
@@ -290,7 +309,7 @@ class TestKanbanBoard(IntegrationTestCase):
 		)
 
 		other = "kanban_perm_test@example.com"
-		if not frappe.db.exists("User", other):
+		if not get_user_by_email(other):
 			frappe.get_doc(
 				{
 					"doctype": "User",
@@ -400,6 +419,25 @@ class TestKanbanBoard(IntegrationTestCase):
 		self.assertEqual(res["lanes"], [{"value": "High", "label": "High", "count": 1}])
 		self.assertEqual(res["unset"], 0)
 		self.assertEqual(res_assign["unset"], 1)
+
+	def test_get_kanban_column_page_respects_permissions(self):
+		frappe.db.set_value("Kanban Board", self.board_name, "private", 0)
+		self.addCleanup(frappe.db.set_value, "Kanban Board", self.board_name, "private", 1)
+		user = create_user("kanban_lane_reader@example.com", "Desk User")
+		frappe.db.set_value("ToDo", self.todos[0], "allocated_to", user.name)
+		self.addCleanup(frappe.db.set_value, "ToDo", self.todos[0], "allocated_to", None)
+
+		with self.set_user(user.name):
+			frappe.local.form_dict = frappe._dict(
+				{
+					"board_name": self.board_name,
+					"column_name": "Open",
+					"doctype": "ToDo",
+					"fields": '["name"]',
+					"filters": "[]",
+				}
+			)
+			self.assertEqual(get_kanban_column_page()["total"], 1)
 
 	def test_get_kanban_group_values_rejects_unconfigured_field(self):
 		from frappe.desk.doctype.kanban_board.kanban_board import get_kanban_group_values

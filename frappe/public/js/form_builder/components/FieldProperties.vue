@@ -8,7 +8,9 @@ let store = useStore();
 
 let search_text = ref("");
 let args = computed(() =>
-	store.form.selected_field?.fieldtype === "Table" ? { is_table_field: 1 } : {}
+	["Table", "Table MultiSelect"].includes(store.form.selected_field?.fieldtype)
+		? { is_table_field: 1 }
+		: {}
 );
 
 const LAYOUT_OVERRIDE_PROPS = new Set([
@@ -102,6 +104,10 @@ let docfield_df = computed(() => {
 			) {
 				df.fieldtype = "Select";
 				df.options = ["", "Email", "Name", "Phone", "URL", "Barcode", "IBAN"];
+			}
+			if (store.form.selected_field.fieldtype === "Vue Component") {
+				df.fieldtype = "Select";
+				df.options = ["", ...frappe.boot.ui_islands];
 			}
 
 			const FIELD_DESCRIPTIONS = {

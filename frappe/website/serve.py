@@ -1,6 +1,7 @@
 from werkzeug.wrappers import Response
 
 import frappe
+from frappe import _
 from frappe.permissions import handle_does_not_exist_error
 from frappe.utils.error import log_error_snapshot
 from frappe.website.page_renderers.error_page import ErrorPage
@@ -40,6 +41,13 @@ def handle_exception(e, endpoint, path, http_status_code):
 
 	if isinstance(e, frappe.PageDoesNotExistError):
 		return NotFoundPage(endpoint, error_code or 404).render()
+
+	if isinstance(e, frappe.DoesNotExistError):
+		return ErrorPage(
+			exception=e,
+			title=_("Not Found"),
+			message=_("The resource you are looking for is not available"),
+		).render()
 
 	page = ErrorPage(exception=e)
 	# A rendered error page is a handled exception, so app.py's ">= 500 -> log" rule never
