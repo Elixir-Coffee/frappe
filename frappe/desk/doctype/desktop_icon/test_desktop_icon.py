@@ -18,6 +18,8 @@ class IntegrationTestDesktopIcon(IntegrationTestCase):
 		self.app_icon = frappe.db.get_value("Desktop Icon", {"app": "frappe", "icon_type": "App"}, "name")
 		if not self.app_icon:
 			self.skipTest("frappe has no App icon on this site")
+		if not frappe.db.exists("Workspace", {"name": WORKSPACE, "public": 1}):
+			self.skipTest(f"no public {WORKSPACE} workspace on this site")
 		frappe.db.set_value("Desktop Icon", self.app_icon, "label", "Framework Under Another Label")
 		frappe.db.delete("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"})
 
@@ -45,8 +47,7 @@ class IntegrationTestDesktopIcon(IntegrationTestCase):
 
 		self.assertTrue(self.workspace_icon().hidden)
 
-	def test_patch_hides_the_icon_left_visible_for_a_portal_app(self):
-		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/portal")
+	def insert_unlinked_workspace_icon(self):
 		frappe.get_doc(
 			doctype="Desktop Icon",
 			label=WORKSPACE,
@@ -56,6 +57,33 @@ class IntegrationTestDesktopIcon(IntegrationTestCase):
 			app="frappe",
 		).insert(ignore_links=True)
 
+	def test_patch_hides_the_icon_left_visible_for_a_portal_app(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/portal")
+		self.insert_unlinked_workspace_icon()
+
 		link_workspace_icons_to_app_icon_by_app.execute()
 
 		self.assertTrue(self.workspace_icon().hidden)
+
+	def test_patch_parents_the_icon_left_unparented_for_a_desk_app(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
+		self.insert_unlinked_workspace_icon()
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		icon = self.workspace_icon()
+		self.assertEqual(icon.parent_icon, self.app_icon)
+		self.assertFalse(icon.hidden)
+
+	def test_patch_leaves_an_already_parented_icon_alone_on_a_second_run(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
+		self.insert_unlinked_workspace_icon()
+		link_workspace_icons_to_app_icon_by_app.execute()
+		modified = frappe.db.get_value("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"}, "modified")
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		self.assertEqual(
+			frappe.db.get_value("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"}, "modified"),
+			modified,
+		)
