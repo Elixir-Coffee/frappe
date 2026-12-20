@@ -150,8 +150,10 @@ class Communication(Document, CommunicationEmailMixin):
 		if self.communication_medium == "Email":
 			self.parse_email_for_timeline_links()
 			self.set_timeline_links()
-			self.deduplicate_timeline_links()
 
+		self.deduplicate_timeline_links()
+
+		self.set_standard_user_sender()
 		self.set_sender_full_name()
 
 		if self.is_new():
@@ -212,7 +214,7 @@ class Communication(Document, CommunicationEmailMixin):
 		user_email_signature = (
 			frappe.db.get_value(
 				"User",
-				self.sender,
+				{"email": self.sender.lower()},
 				"email_signature",
 			)
 			if self.sender
@@ -344,35 +346,39 @@ class Communication(Document, CommunicationEmailMixin):
 	def update_db(self, **kwargs):
 		frappe.db.set_value(self.DOCTYPE, self.name, kwargs)
 
+	def set_standard_user_sender(self):
+		"""Administrator is its email and Guest no sender, so that Guest's mail goes from the outgoing email account."""
+		if self.sender == "Administrator":
+			email, full_name = frappe.db.get_value("User", "Administrator", ["email", "full_name"])
+			self.sender = email
+			self.sender_full_name = self.sender_full_name or full_name
+		elif self.sender == "Guest":
+			self.sender = None
+			self.sender_full_name = self.sender_full_name or "Guest"
+
 	def set_sender_full_name(self):
 		if not self.sender_full_name and self.sender:
-			if self.sender == "Administrator":
-				self.sender_full_name = frappe.db.get_value("User", "Administrator", "full_name")
-				self.sender = frappe.db.get_value("User", "Administrator", "email")
-			elif self.sender == "Guest":
-				self.sender_full_name = self.sender
-				self.sender = None
-			else:
-				if self.sent_or_received == "Sent":
-					validate_email_address(self.sender, throw=True)
-				sender_name, sender_email = parse_addr(self.sender)
-				if sender_name == sender_email:
-					sender_name = None
+			if self.sent_or_received == "Sent":
+				validate_email_address(self.sender, throw=True)
+			sender_name, sender_email = parse_addr(self.sender)
+			if sender_name == sender_email:
+				sender_name = None
 
-				self.sender = sender_email
-				self.sender_full_name = sender_name
+			self.sender = sender_email
+			self.sender_full_name = sender_name
 
-				if not self.sender_full_name:
-					self.sender_full_name = frappe.db.get_value("User", self.sender, "full_name")
+			if not self.sender_full_name:
+				self.sender_full_name = frappe.db.get_value(
+					"User", {"email": self.sender.lower()}, "full_name"
+				)
 
-				if not self.sender_full_name:
-					first_name, last_name = frappe.db.get_value(
-						"Contact", filters={"email_id": sender_email}, fieldname=["first_name", "last_name"]
-					) or [None, None]
-					self.sender_full_name = (first_name or "") + (last_name or "")
+			if not self.sender_full_name:
+				self.sender_full_name = frappe.db.get_value(
+					"Contact", {"email_id": sender_email}, "full_name"
+				)
 
-				if not self.sender_full_name:
-					self.sender_full_name = sender_email
+			if not self.sender_full_name:
+				self.sender_full_name = sender_email
 
 	def set_delivery_status(self, commit=False):
 		"""Look into the status of Email Queue linked to this Communication and set the Delivery Status of this Communication"""
@@ -502,6 +508,8 @@ def on_doctype_update():
 
 
 def has_permission(doc, ptype, user=None, debug=False):
+	user = user or frappe.session.user
+
 	if ptype == "read":
 		if doc.reference_doctype == "Communication" and doc.reference_name == doc.name:
 			return True
@@ -511,7 +519,22 @@ def has_permission(doc, ptype, user=None, debug=False):
 				doc.reference_doctype, ptype="read", doc=doc.reference_name, user=user, debug=debug
 			)
 
-	return True
+	if ptype == "create":
+		return True
+
+	return has_email_account_access(doc, user)
+
+
+def has_email_account_access(doc, user):
+	"""Emails are limited to the user's linked email accounts, as in list queries."""
+	if doc.communication_medium != "Email" or doc.owner == user:
+		return True
+
+	roles = frappe.get_roles(user)
+	if "Super Email User" in roles or "System Manager" in roles:
+		return True
+
+	return doc.email_account in get_user_email_accounts(user)
 
 
 def get_permission_query_conditions_for_communication(user):
@@ -523,20 +546,19 @@ def get_permission_query_conditions_for_communication(user):
 	if "Super Email User" in roles or "System Manager" in roles:
 		return None
 	else:
-		accounts = frappe.get_all(
-			"User Email",
-			filters={"parent": user},
-			fields=["email_account"],
-			distinct=True,
-		)
+		accounts = get_user_email_accounts(user)
 
 		if not accounts:
 			return """`tabCommunication`.communication_medium!='Email'"""
 
-		email_accounts = ['"{}"'.format(account.get("email_account")) for account in accounts]
+		email_accounts = ['"{}"'.format(account) for account in accounts]
 		return """`tabCommunication`.email_account in ({email_accounts})""".format(
 			email_accounts=",".join(email_accounts)
 		)
+
+
+def get_user_email_accounts(user) -> list[str]:
+	return frappe.get_all("User Email", filters={"parent": user}, pluck="email_account", distinct=True)
 
 
 def get_contacts(email_strings: list[str], auto_create_contact=False) -> list[str]:

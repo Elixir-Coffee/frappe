@@ -12,14 +12,14 @@ from frappe import _, get_module_path
 from frappe.desk.doctype.tag.tag import delete_tags_for_document
 from frappe.model.docstatus import DocStatus
 from frappe.model.dynamic_links import get_dynamic_link_map
-from frappe.model.naming import revert_series_if_last
+from frappe.model.naming import get_document_naming_rule, revert_series_if_last
 from frappe.model.utils import is_virtual_doctype
 from frappe.query_builder import DocType
 from frappe.utils.data import get_link_to_form
 from frappe.utils.file_manager import remove_all
 from frappe.utils.global_search import delete_for_document
 from frappe.utils.logging import connection_for
-from frappe.utils.password import delete_all_passwords_for
+from frappe.utils.password import delete_all_passwords_for, delete_child_row_passwords
 
 
 def delete_doc(
@@ -263,6 +263,9 @@ def add_to_deleted_document(doc):
 
 
 def update_naming_series(doc):
+	if rule := get_document_naming_rule(doc):
+		revert_series_if_last(f"{rule.prefix}.#", doc.name, doc)
+
 	if doc.meta.autoname:
 		if doc.meta.autoname.startswith("naming_series:") and getattr(doc, "naming_series", None):
 			revert_series_if_last(doc.naming_series, doc.name, doc)
@@ -291,7 +294,9 @@ def delete_from_table(doctype: str, name: str, ignore_doctypes: list[str], doc):
 
 	child_doctypes_to_delete = set(child_doctypes) - set(ignore_doctypes)
 	for child_doctype in child_doctypes_to_delete:
-		frappe.db.delete(child_doctype, {"parenttype": doctype, "parent": name})
+		child_filters = {"parenttype": doctype, "parent": name}
+		delete_child_row_passwords(child_doctype, child_filters)
+		frappe.db.delete(child_doctype, child_filters)
 
 
 def update_flags(doc, flags=None, ignore_permissions=False):

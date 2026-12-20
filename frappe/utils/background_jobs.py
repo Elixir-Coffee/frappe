@@ -174,7 +174,12 @@ def enqueue(
 	if deduplicate:
 		if not job_id:
 			frappe.throw(_("`job_id` paramater is required for deduplication."))
-		job = get_job(job_id)
+		try:
+			job = get_job(job_id)
+		except ConnectionError:
+			if not frappe.local.flags.in_migrate:
+				raise
+			job = None
 		if job and job.get_status(refresh=False) in (JobStatus.QUEUED, JobStatus.STARTED):
 			frappe.logger().error(f"Not queueing job {job.id} because it is in queue already")
 			return
@@ -354,11 +359,9 @@ def _execute_job(site, method, event, job_name, kwargs, user=None, is_async=True
 		frappe.db.rollback(chain=True)
 
 		if retry < 5 and (
-			isinstance(
-				e,
-				(frappe.QueryDeadlockError, frappe.QueryTimeoutError, frappe.RetryBackgroundJobError),
-			)
-			or (frappe.db.is_deadlocked(e) or frappe.db.is_timedout(e))
+			isinstance(e, frappe.RetryBackgroundJobError)
+			or frappe.db.is_deadlocked(e)
+			or frappe.db.is_timedout(e)
 		):
 			# retry the job if
 			# 1213 = deadlock

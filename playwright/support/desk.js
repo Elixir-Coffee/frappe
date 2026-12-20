@@ -92,7 +92,12 @@ export class Desk {
 			await input.press("Enter");
 			await input.blur();
 			await expect(dropdown).toHaveCount(0);
-			await expect(input).toHaveValue(value);
+			// a Link that shows titles displays the title, so check the value it holds
+			await expect
+				.poll(() =>
+					input.evaluate((el) => el.closest(".frappe-control").fieldobj.get_value())
+				)
+				.toBe(value);
 		} else if (fieldtype === "Select") {
 			await input.selectOption(value);
 		} else {
@@ -142,10 +147,9 @@ export class Desk {
 		}
 		await input.click();
 		// the picker rewrites the input from its own selection once its show transition ends
-		await expect(this.page.locator(".datepickers-container .datepicker.active")).toHaveCSS(
-			"opacity",
-			"1"
-		);
+		await expect(
+			this.page.locator(".air-datepicker-global-container .air-datepicker.-active-")
+		).toHaveCSS("opacity", "1");
 		if (fieldtype === "Time") {
 			await input.clear();
 		}
@@ -153,7 +157,7 @@ export class Desk {
 
 	async select_form_tab(label) {
 		await this.page
-			.locator(".form-tabs-list [data-toggle='tab']", { hasText: label })
+			.locator(".form-tabs-list [role='tab']", { hasText: label })
 			.first()
 			.click();
 	}
@@ -193,13 +197,28 @@ export class Desk {
 		await expect(this.page.locator(".filter-popover")).toBeAttached();
 	}
 
+	// a second click on the Filter button closes the panel
+	async close_list_filter() {
+		await this.page.locator(".filter-section .filter-button").click();
+		await expect(this.page.locator(".filter-popover")).toHaveCount(0);
+	}
+
+	// a filter row's field picker opens as a combobox panel in <body>
+	async pick_filter_field(label) {
+		const input = this.page.locator(
+			".es-combobox__panel[data-state='open'] .es-combobox__input"
+		);
+		await input.fill(label);
+		await input.press("Enter");
+	}
+
 	async clear_filters() {
 		// saved filters are applied before the first refresh, so let that one render first.
 		// A phone's List view hides the paging area for scroll loading, so a row counts too.
 		await expect(
 			this.page
 				.locator(
-					".list-paging-area:visible, .result .list-row:visible, .no-result:visible"
+					".list-paging-area:visible, .result .list-row-container:not(:has(.render-list-checkbox)) .list-row:visible, .no-result:visible"
 				)
 				.first()
 		).toBeVisible();

@@ -92,7 +92,7 @@ function get_redis_subscriber(kind = "redis_queue", options = {}) {
 	let client;
 	if (connStr && connStr.startsWith("unix://")) {
 		client = redis.createClient({
-			socket: { path: connStr.replace("unix://", ""), ...socket },
+			socket: { ...socket, path: connStr.replace("unix://", "") },
 			...restOptions,
 		});
 	} else {

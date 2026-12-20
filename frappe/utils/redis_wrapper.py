@@ -48,6 +48,13 @@ class RedisWrapper(redis.Redis):
 
 	def __call__(self):
 		"""WARNING: Added for backward compatibility to support frappe.cache().method(...)"""
+		from frappe.deprecation_dumpster import deprecation_warning
+
+		deprecation_warning(
+			"2026-11-20",
+			"v17",
+			"`frappe.cache()` is deprecated, use `frappe.cache` instead.",
+		)
 		return self
 
 	def make_key(self, key, user=None, shared=False):
@@ -130,7 +137,7 @@ class RedisWrapper(redis.Redis):
 					val = generator()
 					size = self.set_value(original_key, val, user=user, shared=shared)
 
-				else:
+				elif use_local_cache:
 					local_cache[key] = val
 
 		return val, size
@@ -458,6 +465,10 @@ class _TrackedConnection(_ClientTrackingMixin, redis.Connection):
 	pass
 
 
+class _TrackedSSLConnection(_ClientTrackingMixin, redis.SSLConnection):
+	pass
+
+
 class _TrackedUnixDomainSocketConnection(_ClientTrackingMixin, redis.UnixDomainSocketConnection):
 	pass
 
@@ -539,9 +550,12 @@ class ClientCache:
 			return
 
 		redis_url = frappe.conf.get("redis_cache") or ""
-		connection_class = (
-			_TrackedUnixDomainSocketConnection if redis_url.startswith("unix://") else _TrackedConnection
-		)
+		if redis_url.startswith("unix://"):
+			connection_class = _TrackedUnixDomainSocketConnection
+		elif redis_url.startswith("rediss://"):
+			connection_class = _TrackedSSLConnection
+		else:
+			connection_class = _TrackedConnection
 		self.redis: RedisWrapper = RedisWrapper.from_url(
 			redis_url,
 			connection_class=connection_class,

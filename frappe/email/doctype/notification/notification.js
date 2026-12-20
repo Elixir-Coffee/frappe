@@ -89,7 +89,7 @@ frappe.notification = {
 			);
 
 			let receiver_fields = [];
-			if (frm.doc.channel === "Email") {
+			if (["Email", "System Notification"].includes(frm.doc.channel)) {
 				receiver_fields = get_receiver_fields(fields, function (df) {
 					return df.options == "Email";
 				});
@@ -139,7 +139,7 @@ Last comment: {{ comments[-1].comment }} by {{ comments[-1].by }}
 &lt;/ul&gt;
 </code></pre>
 			`;
-		} else if (["Slack", "System Notification", "SMS"].includes(frm.doc.channel)) {
+		} else if (["Webhook", "System Notification", "SMS"].includes(frm.doc.channel)) {
 			template = `<h5>Message Example</h5>
 
 <pre>*Order Overdue*
@@ -247,6 +247,7 @@ frappe.ui.form.on("Notification", {
 				args: {
 					notification: frm.doc.name,
 				},
+				type: "GET",
 				callback: function (r) {
 					if (r.message && r.message.length > 0) {
 						frappe.msgprint(r.message.toString());

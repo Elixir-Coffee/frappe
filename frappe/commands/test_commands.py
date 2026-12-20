@@ -34,11 +34,19 @@ import frappe.commands.utils
 import frappe.recorder
 from frappe.core.doctype.doctype.test_doctype import new_doctype
 from frappe.installer import add_to_installed_apps, remove_app
+from frappe.modules.import_file import import_doc
 from frappe.query_builder.utils import db_type_is
 from frappe.tests import IntegrationTestCase, timeout
 from frappe.tests.test_query_builder import run_only_if
 from frappe.tests.utils.test_capabilities import TestService, requires_test_service
-from frappe.utils import add_to_date, execute_in_shell, get_bench_path, get_bench_relative_path, now
+from frappe.utils import (
+	add_to_date,
+	execute_in_shell,
+	get_bench_path,
+	get_bench_relative_path,
+	get_user_by_email,
+	now,
+)
 from frappe.utils.backups import BackupGenerator, fetch_latest_backups
 from frappe.utils.logging import get_log_db
 from frappe.utils.scheduler import enable_scheduler, is_scheduler_inactive
@@ -227,12 +235,135 @@ class BaseTestCommands(IntegrationTestCase):
 
 class TestCommands(BaseTestCommands):
 	def test_browse_sid(self):
-		with patch("click.launch") as launch:
+		self.setup_test_site()
+
+		with patch("webbrowser.open") as launch:
 			with cli(frappe.commands.site.browse, ["--user", "Administrator", "--sid"]) as result:
 				self.assertEqual(result.exit_code, 0)
 				self.assertTrue(result.output.strip())
-				self.assertNotIn("Login URL", result.output)
+				self.assertNotIn("URL:", result.output)
 				launch.assert_not_called()
+
+	def test_browse_prints_and_opens_site_url(self):
+		site = frappe.local.site
+		with patch.dict(os.environ), patch("webbrowser.open") as launch:
+			os.environ.pop("SSH_CONNECTION", None)
+			with cli(frappe.commands.site.browse, [site, "--user", "Administrator"]) as result:
+				self.assertEqual(result.exit_code, 0)
+				url = result.output.strip().removeprefix("URL: ")
+				self.assertIn(f"//{site}", url)
+				self.assertIn("?sid=", url)
+				launch.assert_called_once_with(url)
+
+	def test_browse_skips_browser_over_ssh(self):
+		with patch.dict(os.environ, {"SSH_CONNECTION": "10.0.0.1 22 10.0.0.2 22"}):
+			with patch("webbrowser.open") as launch:
+				with cli(
+					frappe.commands.site.browse, [frappe.local.site, "--user", "Administrator"]
+				) as result:
+					self.assertEqual(result.exit_code, 0)
+					self.assertIn("URL: ", result.output)
+					launch.assert_not_called()
+
+	def test_browse_website_user_lands_on_home_page(self):
+		user = self.make_browse_website_user()
+		with patch.dict(frappe.conf, {"developer_mode": 1}), patch("webbrowser.open"):
+			with cli(frappe.commands.site.browse, [frappe.local.site, "--user", user]) as result:
+				self.assertEqual(result.exit_code, 0)
+				self.assertIn("/me?sid=", result.output)
+
+	def test_browse_keeps_query_and_fragment_of_home_page(self):
+		user = self.make_browse_website_user()
+		original = frappe.db.get_single_value("Portal Settings", "default_portal_home")
+		frappe.db.set_single_value("Portal Settings", "default_portal_home", "me?view=list#tab")
+		frappe.db.commit()
+		self.addCleanup(frappe.db.set_single_value, "Portal Settings", "default_portal_home", original)
+		self.addCleanup(frappe.db.commit)
+		frappe.cache.hdel("home_page", user)
+		with patch.dict(frappe.conf, {"developer_mode": 1}), patch("webbrowser.open"):
+			with cli(frappe.commands.site.browse, [frappe.local.site, "--user", user]) as result:
+				self.assertEqual(result.exit_code, 0)
+				self.assertRegex(result.output, r"/me\?view=list&sid=[^&#\s]+#tab")
+
+	def test_browse_refuses_non_admin_without_developer_mode(self):
+		user = self.make_browse_website_user()
+		with patch.dict(frappe.conf, {"developer_mode": 0}), patch("webbrowser.open") as launch:
+			with cli(frappe.commands.site.browse, [frappe.local.site, "--user", user]) as result:
+				self.assertEqual(result.exit_code, 1)
+				self.assertIn("Only browsing as Administrator is supported", result.output)
+				self.assertNotIn("URL:", result.output)
+				launch.assert_not_called()
+
+	def test_browse_site_argument_takes_priority(self):
+		context_site = CLI_CONTEXT.sites[0]
+		self.assertIn(context_site, frappe.utils.get_sites())
+
+		with patch("webbrowser.open") as launch:
+			with cli(frappe.commands.site.browse, ["missing-browse-site.test"]) as result:
+				self.assertEqual(
+					result.exit_code,
+					1,
+					f"browse used the context site {context_site} instead of the argument",
+				)
+				self.assertIn("Site named missing-browse-site.test doesn't exist", result.output)
+				self.assertNotIn(context_site, result.output)
+				launch.assert_not_called()
+
+	def test_browse_dev_forces_webserver_port(self):
+		site = frappe.local.site
+		config = {
+			"host_name": None,
+			"developer_mode": 0,
+			"http_port": None,
+			"webserver_port": 8123,
+			"restart_supervisor_on_update": 1,
+		}
+		with patch.dict(frappe.conf, config), patch("webbrowser.open"):
+			with cli(frappe.commands.site.browse, [site, "--dev"]) as result:
+				self.assertEqual(result.exit_code, 0)
+				self.assertIn(f"//{site}:8123", result.output)
+
+	def test_get_user_id_finds_a_user_by_id_or_email(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		get_user_id = frappe.commands.site.get_user_id
+
+		with test_user(roles=[], generated_id=True) as user:
+			self.assertEqual(get_user_id(user.name), user.name)
+			self.assertEqual(get_user_id(f" {user.email.upper()} "), user.name)
+
+		self.assertEqual(get_user_id("Administrator"), "Administrator")
+
+		admin_email = frappe.db.get_value("User", "Administrator", "email") or "admin@example.com"
+
+		for value in (admin_email, "not_a_user"):
+			with self.subTest(value=value), self.assertRaises(SystemExit):
+				get_user_id(value)
+
+	def make_browse_website_user(self):
+		email = "browse-website-user@example.com"
+		if not (user := get_user_by_email(email)):
+			user = (
+				frappe.get_doc(
+					doctype="User",
+					email=email,
+					first_name="Browse",
+					user_type="Website User",
+					send_welcome_email=0,
+				)
+				.insert(ignore_permissions=True)
+				.name
+			)
+			frappe.db.commit()
+		self.addCleanup(self.delete_browse_user, user)
+		self.addCleanup(frappe.set_user, frappe.session.user)
+		return user
+
+	def delete_browse_user(self, user):
+		frappe.cache.hdel("home_page", user)
+		frappe.sessions.clear_sessions(user, force=True)
+		frappe.delete_doc("User", user, ignore_permissions=True, force=True)
+		frappe.db.commit()
 
 	def test_execute(self):
 		# test 1: execute a command expecting a numeric output
@@ -967,6 +1098,12 @@ def deleting_doctype_times_out(doctype):
 		yield
 
 
+APP_SIDEBAR = "Abc Test Uninstall Sidebar"
+SITE_SIDEBAR = "Abc Test Uninstall Site Sidebar"
+FRAPPE_SIDEBAR = "Abc Test Frappe Sidebar"
+APP_TYPE = "Abc Test Uninstall Type"
+
+
 class TestRemoveApp(IntegrationTestCase):
 	def test_uninstall_that_failed_on_a_drop_can_be_finished(self):
 		self.assert_failed_uninstall_can_be_finished(drop_table_times_out(on_attempt=2))
@@ -975,28 +1112,102 @@ class TestRemoveApp(IntegrationTestCase):
 		self.assert_failed_uninstall_can_be_finished(deleting_doctype_times_out("Abc Test Uninstall One"))
 
 	def assert_failed_uninstall_can_be_finished(self, failure):
-		from frappe.installer import get_app_owned_modules
+		from frappe.installer import get_app_owned_modules, remove_from_installed_apps
 
 		app = "abc_test_uninstall_app"
 		module = "Abc Test Uninstall Module"
 		doctypes = ["Abc Test Uninstall One", "Abc Test Uninstall Two"]
 		self.addCleanup(self.delete_uninstall_leftovers, module, doctypes)
+		self.addCleanup(remove_from_installed_apps, app)
 		self.make_app_module(app, module, doctypes)
+		add_to_installed_apps(app)
 
 		with fake_app_without_hooks(app), self.set_user("test@example.com"):
 			with failure, self.assertRaises(frappe.QueryTimeoutError):
-				remove_app(app, yes=True, no_backup=True, force=True)
+				remove_app(app, yes=True, no_backup=True)
 			frappe.db.rollback()
 			frappe.flags.in_uninstall = False
 
+			self.assertIn(app, frappe.get_installed_apps())
 			self.assertEqual(get_app_owned_modules(app), [module])
 
-			remove_app(app, yes=True, no_backup=True, force=True)
+			remove_app(app, yes=True, no_backup=True)
 
+		self.assertNotIn(app, frappe.get_installed_apps())
 		for doctype in doctypes:
 			self.assertFalse(frappe.db.exists("DocType", doctype))
 			self.assertFalse(frappe.db.table_exists(doctype, cached=False))
 		self.assertFalse(frappe.db.exists("Module Def", module))
+
+	def test_uninstall_removes_the_apps_sidebars_types_and_layers(self):
+		"""A sidebar the app ships with no module names the app only in `app`, so the module sweep
+		alone left it and its layers behind. A site's own sidebar naming the app stays, released, and
+		another app's sidebar stays as it was."""
+		from frappe.desk.doctype.sidebar_item_type.sidebar_item_type import get_item_types
+		from frappe.installer import remove_from_installed_apps
+
+		app = "abc_test_uninstall_app"
+		module = "Abc Test Uninstall Module"
+		self.addCleanup(self.delete_uninstall_leftovers, module, [])
+		self.addCleanup(self.delete_sidebars, [APP_SIDEBAR, SITE_SIDEBAR, FRAPPE_SIDEBAR])
+		self.addCleanup(frappe.delete_doc, "Sidebar Item Type", APP_TYPE, force=True, ignore_missing=True)
+		self.addCleanup(remove_from_installed_apps, app)
+		self.make_app_module(app, module, [])
+		add_to_installed_apps(app)
+
+		import_doc(
+			{
+				"doctype": "Sidebar Item Type",
+				"name": APP_TYPE,
+				"type_name": APP_TYPE,
+				"module": module,
+				"permission_rule": "Always Visible",
+				"addable": 1,
+			}
+		)
+		app_layers = self.make_sidebar(APP_SIDEBAR, app, APP_TYPE)
+		site_layers = self.make_sidebar(SITE_SIDEBAR, app, "DocType", standard=0)
+		frappe_layers = self.make_sidebar(FRAPPE_SIDEBAR, "frappe", "DocType")
+
+		with fake_app_without_hooks(app):
+			remove_app(app, yes=True, no_backup=True)
+
+		self.assertFalse(frappe.db.exists("Sidebar", APP_SIDEBAR))
+		self.assertFalse(frappe.db.exists("Sidebar Item Type", APP_TYPE))
+		self.assertNotIn(APP_TYPE, get_item_types())
+		for layer in app_layers:
+			self.assertFalse(frappe.db.exists("Custom Sidebar", layer))
+
+		self.assertEqual(frappe.db.get_value("Sidebar", SITE_SIDEBAR, "app"), None)
+		self.assertEqual(frappe.db.get_value("Sidebar", FRAPPE_SIDEBAR, "app"), "frappe")
+		for layer in site_layers + frappe_layers:
+			self.assertTrue(frappe.db.exists("Custom Sidebar", layer))
+
+	def make_sidebar(self, title, app, item_type, standard=1):
+		"""Import a module-less sidebar naming `app`, with a site layer and a user layer on it."""
+		import_doc(
+			{
+				"doctype": "Sidebar",
+				"name": title,
+				"title": title,
+				"app": app,
+				"standard": standard,
+				"items": [{"item_type": item_type, "link_doctype": "DocType", "link_to": "ToDo"}],
+			}
+		)
+		return [
+			frappe.get_doc({"doctype": "Custom Sidebar", "sidebar": title, "user": user})
+			.insert(ignore_permissions=True)
+			.name
+			for user in ("", "test@example.com")
+		]
+
+	def delete_sidebars(self, titles):
+		for title in titles:
+			for layer in frappe.get_all("Custom Sidebar", filters={"sidebar": title}, pluck="name"):
+				frappe.delete_doc("Custom Sidebar", layer, force=True)
+			frappe.delete_doc("Sidebar", title, force=True, ignore_missing=True)
+		frappe.db.commit()  # nosemgrep
 
 	def make_app_module(self, app, module, doctypes):
 		# In developer mode a new Module Def gets a folder inside its app, and this app doesn't exist
@@ -1172,6 +1383,26 @@ class TestSchedulerUtils(BaseTestCommands):
 			self.assertEqual(result.exit_code, 0)
 
 
+def _run_console_session(site, cells, args):
+	from IPython.terminal.embed import InteractiveShellEmbed
+
+	entered = []
+
+	def interact(shell):
+		frappe.set_user("Guest")
+		for cell in cells:
+			shell.run_cell(cell).raise_error()
+		entered.append(True)
+
+	with patch.object(InteractiveShellEmbed, "interact", interact):
+		result = CliRunner().invoke(frappe.commands.utils.console, args=args, obj=frappe._dict(sites=[site]))
+	if result.exception:
+		print(result.output)
+		raise result.exception
+	assert result.exit_code == 0, result.output
+	assert entered, "The console did not enter its interactive shell"
+
+
 class TestCommandUtils(IntegrationTestCase):
 	def test_bench_helper(self):
 		from frappe.utils.bench_helper import get_app_groups
@@ -1179,6 +1410,65 @@ class TestCommandUtils(IntegrationTestCase):
 		app_groups = get_app_groups()
 		self.assertIn("frappe", app_groups)
 		self.assertIsInstance(app_groups["frappe"], click.Group)
+
+	def run_console(self, cells, autoreload=False):
+		# Isolate IPython's singleton and the console's atexit cleanup from the test runner.
+		result = subprocess.run(
+			[
+				sys.executable,
+				"-c",
+				"import json, sys, frappe; frappe.init(sys.argv[1]); "
+				"from frappe.commands.test_commands import _run_console_session; "
+				"_run_console_session(sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3]))",
+				frappe.local.site,
+				json.dumps(cells),
+				json.dumps(["--autoreload"] if autoreload else []),
+			],
+			capture_output=True,
+			text=True,
+			timeout=30,
+		)
+		self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+	def test_console_frappe_and_database(self):
+		self.run_console(
+			[
+				"assert frappe.__name__ == 'frappe'",
+				f"assert frappe.local.site == {frappe.local.site!r}",
+				"assert frappe.session.user == 'Guest'",
+				"assert frappe.db.get_value('User', 'Guest', 'name') == 'Guest'",
+				"def query_guest(): return frappe.db.get_value('User', 'Guest', 'name')",
+				"assert query_guest() == 'Guest'",
+			]
+		)
+
+	def test_console_does_not_expose_command_locals(self):
+		self.run_console(
+			[
+				"assert not {'context', 'site', 'autoreload', 'register', 'terminal', "
+				"'all_apps', 'failed_to_import', 'app', 'InteractiveShellEmbed', 'ultratb'} "
+				"& (set(locals()) | set(globals()))",
+			]
+		)
+
+	def test_console_functions_share_namespace(self):
+		for autoreload in (False, True):
+			with self.subTest(autoreload=autoreload):
+				self.run_console(
+					[
+						"value = 10",
+						"def first(): return value",
+						"def second(): return first()",
+						"assert second() == 10",
+						"value = 20",
+						"assert second() == 20",
+						"from collections import Counter",
+						"def count_values(): return Counter(first() for _ in range(3))",
+						"assert count_values() == {20: 3}",
+						"assert [first() for _ in range(3)] == [20, 20, 20]",
+					],
+					autoreload=autoreload,
+				)
 
 
 class TestTrimDatabase(IntegrationTestCase):

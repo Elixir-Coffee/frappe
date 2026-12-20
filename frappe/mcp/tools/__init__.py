@@ -13,9 +13,9 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationErr
 from pydantic.json_schema import GenerateJsonSchema
 
 import frappe
-from frappe import _
 from frappe.mcp.protocol import INVALID_PARAMS, METHOD_NOT_FOUND, McpError
 from frappe.monitor import add_data_to_monitor
+from frappe.permissions import SYSTEM_USER_ROLE
 from frappe.utils import strip_html
 from frappe.utils.response import json_handler
 
@@ -82,10 +82,17 @@ class Tool:
 		return definition
 
 
+@dataclass(frozen=True)
+class ToolResult:
+	"""A tool's JSON value, with content blocks such as images that follow its text."""
+
+	value: dict
+	content: tuple[dict, ...] = ()
+
+
 def registry() -> tuple[Tool, ...]:
 	from frappe.mcp.tools.discover import (
 		GET_DOCTYPE_SCHEMA,
-		GET_DOCUMENT_METHOD_SCHEMA,
 		GET_METHOD_SCHEMA,
 		LIST_DOCUMENT_METHODS,
 		SEARCH_DOCTYPES,
@@ -101,13 +108,12 @@ def registry() -> tuple[Tool, ...]:
 	)
 	from frappe.mcp.tools.methods import CALL_DOCUMENT_METHOD, CALL_METHOD
 
-	return (
+	registered_tools = (
 		SEARCH_DOCTYPES,
 		GET_DOCTYPE_SCHEMA,
 		SEARCH_METHODS,
 		GET_METHOD_SCHEMA,
 		LIST_DOCUMENT_METHODS,
-		GET_DOCUMENT_METHOD_SCHEMA,
 		LIST_DOCUMENTS,
 		GET_DOCUMENT,
 		COUNT_DOCUMENTS,
@@ -117,6 +123,17 @@ def registry() -> tuple[Tool, ...]:
 		CALL_METHOD,
 		CALL_DOCUMENT_METHOD,
 	)
+	if SYSTEM_USER_ROLE in frappe.get_roles():
+		return registered_tools
+
+	method_tools = (
+		SEARCH_METHODS,
+		GET_METHOD_SCHEMA,
+		LIST_DOCUMENT_METHODS,
+		CALL_METHOD,
+		CALL_DOCUMENT_METHOD,
+	)
+	return tuple(tool for tool in registered_tools if tool not in method_tools)
 
 
 def definitions() -> list[dict]:
@@ -126,10 +143,10 @@ def definitions() -> list[dict]:
 def call(params: dict) -> dict:
 	name = params.get("name")
 	if not isinstance(name, str):
-		raise McpError(INVALID_PARAMS, _("Tool name must be a string"))
+		raise McpError(INVALID_PARAMS, "Tool name must be a string")
 	tool = next((tool for tool in registry() if tool.name == name), None)
 	if tool is None:
-		raise McpError(METHOD_NOT_FOUND, _("Unknown MCP tool: {0}").format(name), status=404)
+		raise McpError(METHOD_NOT_FOUND, "Unknown MCP tool: {0}".format(name), status=404)
 
 	add_data_to_monitor(mcp_tool=name)
 	try:
@@ -138,7 +155,10 @@ def call(params: dict) -> dict:
 		return error_result(validation_message(error))
 
 	with form_dict(arguments.model_dump()):
-		return success_result(tool.handler(**frappe.form_dict))
+		result = tool.handler(**frappe.form_dict)
+		if isinstance(result, ToolResult):
+			return success_result(result.value, result.content)
+		return success_result(result)
 
 
 @contextmanager
@@ -155,12 +175,12 @@ def form_dict(arguments: dict) -> Iterator[dict]:
 		frappe.local.response = original_response
 
 
-def success_result(value: Any) -> dict:
+def success_result(value: Any, content: tuple[dict, ...] = ()) -> dict:
 	structured = value if isinstance(value, dict) else {"result": value}
 	# Normalize dates and other Frappe values before the request commits.
 	text = json.dumps(structured, default=json_handler, allow_nan=False)
 	return {
-		"content": [{"type": "text", "text": text}],
+		"content": [{"type": "text", "text": text}, *content],
 		"structuredContent": json.loads(text),
 		"isError": False,
 	}
@@ -171,7 +191,7 @@ def validation_message(error: ValidationError) -> str:
 	for issue in error.errors(include_input=False, include_url=False, include_context=False):
 		location = ".".join(str(part) for part in issue["loc"]) or "arguments"
 		issues.append(f"{location}: {issue['msg']}")
-	return _("Invalid tool arguments: {0}").format("; ".join(issues))
+	return "Invalid tool arguments: {0}".format("; ".join(issues))
 
 
 def error_result(message: str) -> dict:
