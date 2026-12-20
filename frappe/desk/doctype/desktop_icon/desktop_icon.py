@@ -349,15 +349,10 @@ def create_desktop_icons_from_workspace():
 				# save, so every generated row landed with no app and was invisible to anything
 				# asking an icon which app it came from.
 				icon.app = app_name
-				# App icons are labelled by `app_title`; an app that declares no such hook has
-				# none to parent this workspace icon to, and looking one up by a null label
-				# would match whatever unlabelled row happens to exist.
 				app_title = (frappe.get_hooks("app_title", app_name=app_name) or [None])[0]
-				app_icon = (
-					frappe.db.exists("Desktop Icon", {"label": app_title, "icon_type": "App"})
-					if app_title
-					else None
-				)
+				# By `app`, not by label: an app may ship its App icon under a label other
+				# than its `app_title` (lms: "Frappe Learning" vs "Learning").
+				app_icon = get_app_icon(app_name)
 				if app_icon:
 					icon.parent_icon = app_icon
 
@@ -392,6 +387,11 @@ def create_desktop_icons_from_workspace():
 					# calling it turned one unseedable workspace into a TypeError that aborted
 					# the loop.
 					frappe.log_error("Creation of Desktop Icon Failed")
+
+
+def get_app_icon(app_name: str) -> str | None:
+	"""Name of the App icon `app_name` has on the grid, if any."""
+	return frappe.db.get_value("Desktop Icon", {"app": app_name, "icon_type": "App"}, "name")
 
 
 def create_desktop_icons_from_installed_apps():
