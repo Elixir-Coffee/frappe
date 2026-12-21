@@ -1,20 +1,89 @@
 # Copyright (c) 2025, Frappe Technologies and Contributors
 # See license.txt
 
-# import frappe
+import frappe
+from frappe.desk.doctype.desktop_icon.desktop_icon import create_desktop_icons_from_workspace
+from frappe.patches.v17_0 import link_workspace_icons_to_app_icon_by_app
 from frappe.tests import IntegrationTestCase
 
-# On IntegrationTestCase, the doctype test records and all
-# link-field test record dependencies are recursively loaded
-# Use these module variables to add/remove to/from that list
 EXTRA_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
 IGNORE_TEST_RECORD_DEPENDENCIES = []  # eg. ["User"]
 
+WORKSPACE = "Users"
+
 
 class IntegrationTestDesktopIcon(IntegrationTestCase):
-	"""
-	Integration tests for DesktopIcon.
-	Use this class for testing interactions between multiple components.
-	"""
+	def setUp(self):
+		self.addCleanup(frappe.db.rollback)
+		self.app_icon = frappe.db.get_value("Desktop Icon", {"app": "frappe", "icon_type": "App"}, "name")
+		if not self.app_icon:
+			self.skipTest("frappe has no App icon on this site")
+		if not frappe.db.exists("Workspace", {"name": WORKSPACE, "public": 1}):
+			self.skipTest(f"no public {WORKSPACE} workspace on this site")
+		frappe.db.set_value("Desktop Icon", self.app_icon, "label", "Framework Under Another Label")
+		frappe.db.delete("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"})
 
-	pass
+	def workspace_icon(self):
+		return frappe.db.get_value(
+			"Desktop Icon",
+			{"label": WORKSPACE, "icon_type": "Link"},
+			["hidden", "parent_icon"],
+			as_dict=True,
+		)
+
+	def test_workspace_icon_is_parented_to_an_app_icon_labelled_otherwise(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
+
+		create_desktop_icons_from_workspace()
+
+		icon = self.workspace_icon()
+		self.assertEqual(icon.parent_icon, self.app_icon)
+		self.assertFalse(icon.hidden)
+
+	def test_workspace_icon_of_a_portal_app_labelled_otherwise_is_hidden(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/portal")
+
+		create_desktop_icons_from_workspace()
+
+		self.assertTrue(self.workspace_icon().hidden)
+
+	def insert_unlinked_workspace_icon(self):
+		frappe.get_doc(
+			doctype="Desktop Icon",
+			label=WORKSPACE,
+			icon_type="Link",
+			link_type="Workspace Sidebar",
+			link_to=WORKSPACE,
+			app="frappe",
+		).insert(ignore_links=True)
+
+	def test_patch_hides_the_icon_left_visible_for_a_portal_app(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/portal")
+		self.insert_unlinked_workspace_icon()
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		self.assertTrue(self.workspace_icon().hidden)
+
+	def test_patch_parents_the_icon_left_unparented_for_a_desk_app(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
+		self.insert_unlinked_workspace_icon()
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		icon = self.workspace_icon()
+		self.assertEqual(icon.parent_icon, self.app_icon)
+		self.assertFalse(icon.hidden)
+
+	def test_patch_leaves_an_already_parented_icon_alone_on_a_second_run(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
+		self.insert_unlinked_workspace_icon()
+		link_workspace_icons_to_app_icon_by_app.execute()
+		modified = frappe.db.get_value("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"}, "modified")
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		self.assertEqual(
+			frappe.db.get_value("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"}, "modified"),
+			modified,
+		)
