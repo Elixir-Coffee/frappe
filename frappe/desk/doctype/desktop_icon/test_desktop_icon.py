@@ -2,7 +2,10 @@
 # See license.txt
 
 import frappe
-from frappe.desk.doctype.desktop_icon.desktop_icon import create_desktop_icons_from_workspace
+from frappe.desk.doctype.desktop_icon.desktop_icon import (
+	create_desktop_icons_from_workspace,
+	get_app_icon,
+)
 from frappe.patches.v17_0 import link_workspace_icons_to_app_icon_by_app
 from frappe.tests import IntegrationTestCase
 
@@ -87,3 +90,17 @@ class IntegrationTestDesktopIcon(IntegrationTestCase):
 			frappe.db.get_value("Desktop Icon", {"label": WORKSPACE, "icon_type": "Link"}, "modified"),
 			modified,
 		)
+
+	def test_get_app_icon_is_the_oldest_when_an_app_has_two_app_icons(self):
+		twin = frappe.get_doc(
+			doctype="Desktop Icon",
+			label="Framework Twin",
+			icon_type="App",
+			link_type="External",
+			link="/app/build",
+			app="frappe",
+		).insert(ignore_links=True)
+		# creation decides, whatever order the rows come back in: age the twin below the original
+		frappe.db.set_value("Desktop Icon", twin.name, "creation", "2000-01-01 00:00:00")
+
+		self.assertEqual(get_app_icon("frappe"), twin.name)

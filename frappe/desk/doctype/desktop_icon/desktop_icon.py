@@ -391,7 +391,10 @@ def create_desktop_icons_from_workspace():
 
 def get_app_icon(app_name: str) -> str | None:
 	"""Name of the App icon `app_name` has on the grid, if any."""
-	return frappe.db.get_value("Desktop Icon", {"app": app_name, "icon_type": "App"}, "name")
+	# oldest first, so two App icons for one app resolve the same way on every run
+	return frappe.db.get_value(
+		"Desktop Icon", {"app": app_name, "icon_type": "App"}, "name", order_by="creation asc"
+	)
 
 
 def create_desktop_icons_from_installed_apps():
