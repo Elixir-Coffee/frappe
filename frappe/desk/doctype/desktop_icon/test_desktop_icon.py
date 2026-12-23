@@ -83,6 +83,26 @@ class IntegrationTestDesktopIcon(IntegrationTestCase):
 
 		self.assertEqual(frappe.db.get_value("Desktop Icon", hand_made.name, "hidden"), 0)
 
+	def test_patch_leaves_an_icon_named_for_a_workspace_that_is_not_public_alone(self):
+		# label == link_to, as the generator leaves it, but no public Workspace of that name.
+		# Mutation: drop ``or icon.label not in workspaces`` from the patch's guard.
+		name = "Framework Missing Workspace"
+		self.assertFalse(frappe.db.exists("Workspace", {"name": name, "public": 1}))
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/portal")
+		icon = frappe.get_doc(
+			doctype="Desktop Icon",
+			label=name,
+			icon_type="Link",
+			link_type="Workspace Sidebar",
+			link_to=name,
+			app="frappe",
+		).insert(ignore_links=True)
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		self.assertEqual(frappe.db.get_value("Desktop Icon", icon.name, "hidden"), 0)
+		self.assertFalse(frappe.db.get_value("Desktop Icon", icon.name, "parent_icon"))
+
 	def test_patch_parents_the_icon_left_unparented_for_a_desk_app(self):
 		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
 		self.insert_unlinked_workspace_icon()

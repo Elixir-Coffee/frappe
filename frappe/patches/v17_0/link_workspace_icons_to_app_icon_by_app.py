@@ -7,7 +7,11 @@ def execute():
 
 	Only apps whose App icon label differs from their `app_title` were affected, and only icons
 	still as the generator left them are touched: visible, no parent, and named for the public
-	workspace they link to (`label == link_to`). A hand-made icon of the same app keeps its place.
+	public workspace they link to (`label == link_to`, and that workspace exists and is public).
+	A hand-made icon of the same app keeps its place.
+
+	Accepted residual: a hand-made icon that happens to carry the workspace's own name as its
+	label and `link_to` is indistinguishable from a generated one and is treated as generated.
 
 	The portal test (`link` not under `/app`, so `/desk` and `/lms` count as portal) is the
 	generator's own rule in `create_desktop_icons_from_workspace`; keep the two identical.
