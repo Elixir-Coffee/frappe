@@ -68,6 +68,21 @@ class IntegrationTestDesktopIcon(IntegrationTestCase):
 
 		self.assertTrue(self.workspace_icon().hidden)
 
+	def test_patch_leaves_a_hand_made_icon_of_the_app_alone(self):
+		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/portal")
+		hand_made = frappe.get_doc(
+			doctype="Desktop Icon",
+			label="Framework Hand Made",
+			icon_type="Link",
+			link_type="Workspace Sidebar",
+			link_to=WORKSPACE,
+			app="frappe",
+		).insert(ignore_links=True)
+
+		link_workspace_icons_to_app_icon_by_app.execute()
+
+		self.assertEqual(frappe.db.get_value("Desktop Icon", hand_made.name, "hidden"), 0)
+
 	def test_patch_parents_the_icon_left_unparented_for_a_desk_app(self):
 		frappe.db.set_value("Desktop Icon", self.app_icon, "link", "/app/build")
 		self.insert_unlinked_workspace_icon()
