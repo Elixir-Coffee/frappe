@@ -6,7 +6,7 @@ def execute():
 	"""Hide or parent the workspace icons generated while the App icon was looked up by label.
 
 	Only apps whose App icon label differs from their `app_title` were affected, and only icons
-	still as the generator left them are touched: visible, no parent, and named for the public
+	still as the generator left them are touched: visible, no parent, and named for the
 	public workspace they link to (`label == link_to`, and that workspace exists and is public).
 	A hand-made icon of the same app keeps its place.
 
