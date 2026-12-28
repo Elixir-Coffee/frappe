@@ -1,3 +1,9 @@
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+	from pypdf import PdfWriter
+
+
 class PDFTransformer:
 	def __init__(self, browser):
 		self.browser = browser
@@ -50,10 +56,12 @@ class PDFTransformer:
 
 		if footer:
 			footer_height = footer.pages[0].mediabox.top
+			self.mark_as_artifacts(footer.pages, "/Type /Pagination /Subtype /Footer", body)
 			body_transform = footer_height
 
 		if header:
 			header_height = header.pages[0].mediabox.top
+			self.mark_as_artifacts(header.pages, "/Type /Pagination /Subtype /Header", body)
 			header_transform = body_height + footer_height
 
 		# full page height: the body was rendered on a page shortened by the
@@ -142,6 +150,16 @@ class PDFTransformer:
 					]
 				)
 
+	@staticmethod
+	def mark_as_artifacts(pages, properties, body):
+		"""Screen readers skip artifacts. Does nothing unless `body`, which `pages` get merged into, is tagged."""
+		if "/MarkInfo" not in body.root_object:
+			return
+		for page in pages:
+			content = page.get_contents()
+			content.set_data(f"/Artifact <<{properties}>> BDC\n".encode() + content.get_data() + b"\nEMC")
+			page.replace_contents(content)
+
 	def _transform(self, page, page_top, ty):
 		from pypdf.generic import FloatObject
 
@@ -169,3 +187,33 @@ class PDFTransformer:
 
 		# Read up to size bytes from the object and return them
 		return stream.read()
+
+
+def merge_copies(
+	pdfs: list[bytes], password: str | None = None, output: "PdfWriter | None" = None
+) -> "bytes | PdfWriter":
+	"""Join the copies of one print. Returns `output` with their pages added, or the PDF bytes."""
+	from io import BytesIO
+
+	from pypdf import PdfReader, PdfWriter
+	from pypdf.generic import NameObject
+
+	readers = [PdfReader(BytesIO(pdf)) for pdf in pdfs]
+	writer = PdfWriter() if output is None else output
+	for reader in readers:
+		first_new_page = len(writer.pages)
+		writer.append_pages_from_reader(reader)
+		PDFTransformer.resolve_internal_links(writer, reader, first_new_page)
+	if output is not None:
+		return output
+
+	writer.add_metadata(readers[0].metadata or {})
+	if lang := readers[0].root_object.get("/Lang"):
+		writer.root_object[NameObject("/Lang")] = lang
+	if password:
+		from frappe.utils.pdf import encrypt_pdf_writer
+
+		encrypt_pdf_writer(writer, password)
+	stream = BytesIO()
+	writer.write(stream)
+	return stream.getvalue()

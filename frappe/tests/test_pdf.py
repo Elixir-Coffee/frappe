@@ -150,6 +150,20 @@ class TestPdf(IntegrationTestCase):
 		self.assertEqual(reader.trailer["/Encrypt"]["/V"], 5)
 		self.assertEqual(reader.trailer["/Encrypt"]["/R"], 6)
 
+	def test_password_opens_pdf_raw_or_normalized(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		password = "\u095c\u3000\uff11"
+		pdf = pdfgen.encrypt_pdf(blank_pdf(), password)
+		self.assertTrue(PdfReader(io.BytesIO(pdf)).decrypt(password.encode()))
+		self.assertTrue(PdfReader(io.BytesIO(pdf)).decrypt(password))
+
+	def test_password_of_only_invisible_characters_is_refused(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		with self.assertRaises(frappe.ValidationError):
+			pdfgen.encrypt_pdf(blank_pdf(), "\u00ad\u200b")
+
 	def test_event_handlers_render_with_chromium(self):
 		from frappe.utils.pdf_generator.pluto import plutoprint_can_render
 
@@ -931,6 +945,61 @@ class TestChromePdfGeometry(IntegrationTestCase):
 		self.assertRaisesRegex(frappe.ValidationError, "no room for content", browser.prepare_options_for_pdf)
 
 
+class TestTaggedPdf(IntegrationTestCase):
+	def setUp(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+
+	def get_tagged_pdf(self, header="", footer=""):
+		return pdfgen.get_pdf(f"{header}<p>body</p>{footer}", {"generate-tagged-pdf": True})
+
+	def get_marked_content(self, pdf):
+		from pypdf.generic import ContentStream
+
+		reader = PdfReader(io.BytesIO(pdf))
+		operations = ContentStream(reader.pages[0].get_contents(), reader).operations
+		return [operands for operands, operator in operations if operator == b"BDC"]
+
+	def get_artifacts(self, pdf):
+		return [properties for tag, properties in self.get_marked_content(pdf) if tag == "/Artifact"]
+
+	def test_setting_tags_the_pdf(self):
+		with self.change_settings("Print Settings", tagged_pdf=1):
+			pdf = pdfgen.get_pdf("<p>body</p>")
+		self.assertIn("/MarkInfo", PdfReader(io.BytesIO(pdf)).root_object)
+
+	def test_pdf_is_not_tagged_by_default(self):
+		pdf = pdfgen.get_pdf("<p>body</p>")
+		self.assertNotIn("/MarkInfo", PdfReader(io.BytesIO(pdf)).root_object)
+
+	def test_option_overrides_the_setting(self):
+		with self.change_settings("Print Settings", tagged_pdf=1):
+			pdf = pdfgen.get_pdf("<p>body</p>", {"generate-tagged-pdf": False})
+		self.assertNotIn("/MarkInfo", PdfReader(io.BytesIO(pdf)).root_object)
+
+	def test_header_is_an_artifact(self):
+		pdf = self.get_tagged_pdf(header='<div id="header-html">TOP</div>')
+		self.assertEqual([artifact["/Subtype"] for artifact in self.get_artifacts(pdf)], ["/Header"])
+
+	def test_footer_is_an_artifact(self):
+		pdf = self.get_tagged_pdf(footer='<div id="footer-html">BOTTOM</div>')
+		self.assertEqual([artifact["/Subtype"] for artifact in self.get_artifacts(pdf)], ["/Footer"])
+
+	def test_header_and_footer_do_not_reuse_the_body_tags(self):
+		pdf = self.get_tagged_pdf('<div id="header-html">TOP</div>', '<div id="footer-html">BOTTOM</div>')
+		tags = [properties for _, properties in self.get_marked_content(pdf) if "/MCID" in properties]
+		self.assertEqual([properties["/MCID"] for properties in tags], [0])
+
+	def test_page_background_is_an_artifact(self):
+		from frappe.utils.print_format_generator import PrintFormatGenerator
+
+		print_format = frappe.new_doc("Print Format", doc_type="ToDo", format_data="{}")
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "Oak"}).insert()
+		generator = PrintFormatGenerator(print_format, todo)
+		pdf = generator.underlay_background(self.get_tagged_pdf(), {"url": "", "opacity": 100})
+		self.assertIn("/Background", [artifact["/Type"] for artifact in self.get_artifacts(pdf)])
+
+
 class TestChromeCdpReliability(IntegrationTestCase):
 	"""Unit tests for CDP failure handling — no chromium process involved."""
 
@@ -1011,3 +1080,88 @@ class TestChromeCdpReliability(IntegrationTestCase):
 
 		with patch.object(client, "wait_for_event", partial(client.wait_for_event, timeout=0.05)):
 			self.assertRaisesRegex(RuntimeError, "Timed out", page.set_tab_url, "http://example.com")
+
+
+class TestLabelSheet(IntegrationTestCase):
+	def make_label_format(self):
+		return frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"name": f"_Test Label {frappe.generate_hash(length=6)}",
+				"doc_type": "ToDo",
+				"print_format_builder_beta": 1,
+				"pdf_generator": "Typst",
+				"margin_top": 0,
+				"margin_bottom": 0,
+				"format_data": frappe.as_json(
+					{
+						"page": {"size": "Custom", "width": 70, "height": 37},
+						"sections": [
+							{"columns": [{"fields": [{"fieldtype": "Data", "fieldname": "description"}]}]}
+						],
+					}
+				),
+			}
+		).insert()
+
+	def print_labels(self, descriptions, **kwargs):
+		from frappe.utils.print_format import _download_multi_pdf
+
+		label_format = self.make_label_format()
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		names = [
+			frappe.get_doc({"doctype": "ToDo", "description": description}).insert().name
+			for description in descriptions
+		]
+		_download_multi_pdf(
+			"ToDo",
+			frappe.as_json(names),
+			format=label_format.name,
+			no_letterhead=True,
+			options=frappe.as_json({"page-size": "Letter"}),
+			**kwargs,
+		)
+		return PdfReader(io.BytesIO(frappe.local.response.filecontent))
+
+	def test_labels_fill_sheets_in_order(self):
+		reader = self.print_labels(["Oak", "Linen"], label_columns=3, label_rows=1, label_copies=2)
+
+		self.assertEqual(
+			[[page.extract_text().count(text) for text in ("Oak", "Linen")] for page in reader.pages],
+			[[2, 1], [0, 1]],
+		)
+
+	def test_identical_sheets_are_kept(self):
+		reader = self.print_labels(["Oak"], label_columns=1, label_rows=1, label_copies=3)
+
+		self.assertEqual(len({page.indirect_reference.idnum for page in reader.pages}), 3)
+
+	def test_sheet_takes_the_page_size_choice(self):
+		reader = self.print_labels(["Oak"], label_columns=3, label_rows=1)
+
+		self.assertAlmostEqual(float(reader.pages[0].mediabox.width), 216 * 72 / 25.4, places=1)
+
+	def test_labels_beyond_the_limit_are_refused(self):
+		from frappe.utils.print_format import LabelSheetError
+
+		self.addCleanup(
+			frappe.db.set_single_value,
+			"Print Settings",
+			"max_bulk_print_docs",
+			frappe.db.get_single_value("Print Settings", "max_bulk_print_docs"),
+		)
+		frappe.db.set_single_value("Print Settings", "max_bulk_print_docs", 2)
+
+		with self.assertRaises(LabelSheetError):
+			self.print_labels(["Oak"], label_columns=3, label_rows=1, label_copies=3)
+
+	def test_label_larger_than_its_cell_is_reported(self):
+		from unittest.mock import patch
+
+		from frappe.utils.print_format import LabelSheetError
+
+		with patch("frappe.utils.print_format.publish_failure") as publish_failure:
+			with self.assertRaises(LabelSheetError):
+				self.print_labels(["Oak"], label_columns=4, label_rows=1, task_id=frappe.generate_hash())
+		publish_failure.assert_called_once()

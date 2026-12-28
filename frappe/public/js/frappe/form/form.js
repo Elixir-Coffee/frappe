@@ -11,6 +11,7 @@ import "./success_action";
 import "./script_manager";
 import "./script_helpers";
 import "./sidebar/form_sidebar";
+import "./mobile_overview";
 import "./footer/footer";
 import "./form_tour";
 import { UndoManager } from "./undo_manager";
@@ -68,7 +69,10 @@ frappe.ui.form.get_breadcrumbs = function (frm) {
 	let title = frappe.model.get_doc_title(frm.doc);
 	title = __(title);
 	if (frappe.utils.is_html(title)) title = strip_html(title);
-	items.push({ label: title });
+	const { MobileOverview } = frappe.ui.form;
+	items.push({
+		label: MobileOverview.shows_title(frm) ? MobileOverview.get_page_title(frm) : title,
+	});
 
 	return items;
 };
@@ -332,6 +336,7 @@ frappe.ui.form.Form = class FrappeForm {
 		}
 
 		this.dashboard = new frappe.ui.form.Dashboard(dashboard_parent, this);
+		this.mobile_overview = new frappe.ui.form.MobileOverview(this);
 
 		this.tour = new frappe.ui.form.FormTour({
 			frm: this,
@@ -812,6 +817,7 @@ frappe.ui.form.Form = class FrappeForm {
 		} else {
 			this.layout.wrapper.find(".form-page").prepend($dashboard);
 		}
+		this.mobile_overview.attach_wrapper();
 
 		old_wrapper.remove();
 
@@ -987,6 +993,7 @@ frappe.ui.form.Form = class FrappeForm {
 		this.viewers.refresh();
 
 		this.dashboard.refresh();
+		this.mobile_overview.refresh();
 		this.page.set_breadcrumbs(frappe.ui.form.get_breadcrumbs(this));
 
 		this.show_submit_message();
@@ -2699,7 +2706,12 @@ frappe.ui.form.Form = class FrappeForm {
 		const new_hash = next_tab_name.replace("__details", "");
 		const url = new URL(window.location.href);
 		url.hash = new_hash;
-		if (url.href !== window.location.href) {
+
+		// On first render the hash can link to a comment or field, which scroll_to_element() still has to read.
+		const hash = window.location.hash.substring(1);
+		const links_to_element =
+			!previous_tab_name && hash && !this.layout.tabs.some((t) => t.df.fieldname === hash);
+		if (url.href !== window.location.href && !links_to_element) {
 			history.replaceState(null, null, url);
 		}
 

@@ -580,11 +580,12 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 	/** Mirrors the server seed. */
 	default_card_fieldnames(meta) {
 		// Check fields read as Yes/No, which says little on a card; users can still add them
-		const usable = (df) =>
-			frappe.model.is_value_type(df.fieldtype) && !df.hidden && df.fieldtype !== "Check";
-		let dfs = meta.fields.filter((df) => df.in_list_view && usable(df));
-		if (!dfs.length) dfs = meta.fields.filter((df) => df.reqd && usable(df));
-		return dfs.map((df) => df.fieldname).slice(0, 6);
+		return frappe.meta
+			.get_display_fields(meta, "in_list_view", {
+				usable: (df) => !df.hidden && df.fieldtype !== "Check",
+			})
+			.map((df) => df.fieldname)
+			.slice(0, 6);
 	}
 
 	/** Same fallback order as the server seed. */
@@ -640,14 +641,12 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 	/** Mirrors `frappe.desk.link_preview.get_preview_data`, minus title and image. */
 	default_preview_fieldnames(meta) {
 		const skip = new Set([this.title_field, this.image_field, "name"]);
-		const usable = (df) =>
-			frappe.model.is_value_type(df.fieldtype) &&
-			!df.hidden &&
-			df.fieldtype !== "Check" &&
-			!skip.has(df.fieldname);
-		let dfs = meta.fields.filter((df) => df.in_preview && usable(df));
-		if (!dfs.length) dfs = meta.fields.filter((df) => df.reqd && usable(df));
-		return dfs.map((df) => df.fieldname).slice(0, 6);
+		return frappe.meta
+			.get_display_fields(meta, "in_preview", {
+				usable: (df) => !df.hidden && df.fieldtype !== "Check" && !skip.has(df.fieldname),
+			})
+			.map((df) => df.fieldname)
+			.slice(0, 6);
 	}
 
 	setup_toolbar() {
@@ -753,6 +752,8 @@ frappe.views.KanbanV2Page = class KanbanV2Page {
 		(this._quick_filter_fields || []).forEach((fn) => {
 			const f = page.fields_dict[fn];
 			if (f) {
+				f.datepicker?.destroy();
+				f.awesomplete?.destroy();
 				f.$wrapper && f.$wrapper.remove();
 				delete page.fields_dict[fn];
 			}
