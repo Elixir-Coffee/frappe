@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 from collections.abc import Callable
+from typing import Literal
 from urllib.parse import quote
 
 import frappe
@@ -144,6 +145,7 @@ class StudioApp(WebsiteGenerator):
 		favicon: DF.AttachImage | None
 		frappe_app: DF.Literal[None]
 		is_standard: DF.Check
+		publish_as_island: DF.Check
 		route: DF.Data | None
 		show_on_desktop: DF.Check
 	# end: auto-generated types
@@ -328,7 +330,7 @@ class StudioApp(WebsiteGenerator):
 			frappe.throw(_("Folder {0} already exists.").format(new_path))
 		move_folder(old_path, new_path)
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def generate_app_build(self) -> dict:
 		"""Build the app bundle. Failures are logged to an Error Log and returned as
 		`build_error` instead of raised, so callers can surface them in the UI."""
@@ -354,7 +356,7 @@ class StudioApp(WebsiteGenerator):
 			studio_app=self.name, is_standard=self.is_standard, frappe_app=self.frappe_app
 		).build()
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def publish_app(self):
 		pages = self.pages
 		unresolved_variants = []
@@ -368,13 +370,13 @@ class StudioApp(WebsiteGenerator):
 			**self.generate_app_build(),
 		}
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def unpublish_app(self):
 		for page in self.pages:
 			page_doc = frappe.get_doc("Studio Page", page)
 			page_doc.unpublish()
 
-	def get_assets_from_manifest(self):
+	def get_assets_from_manifest(self, entry: Literal["renderer", "island"] = "renderer"):
 		"""
 		Read the Vite manifest file for this app and return asset paths
 		https://vite.dev/guide/backend-integration.html#backend-integration
@@ -397,13 +399,16 @@ class StudioApp(WebsiteGenerator):
 				manifest = json.load(f)
 
 			# find the entry point for a studio app
-			entry_key = f"renderer-{self.name}.js"
+			entry_key = f"{entry}-{self.name}.js"
 			entry_key = next((key for key in manifest if key.endswith(entry_key)), entry_key)
 
-			entry = manifest[entry_key]
+			if entry_key not in manifest:
+				return None
+
+			chunk = manifest[entry_key]
 			result = {
-				"script": f"{base_path}{entry['file']}",
-				"stylesheets": [f"{base_path}{css_file}" for css_file in entry.get("css", [])],
+				"script": f"{base_path}{chunk['file']}",
+				"stylesheets": [f"{base_path}{css_file}" for css_file in chunk.get("css", [])],
 			}
 
 			# add any imported CSS files
@@ -411,13 +416,17 @@ class StudioApp(WebsiteGenerator):
 				if chunk_key != entry_key and "css" in chunk_data:
 					result["stylesheets"].extend(f"{base_path}{css_file}" for css_file in chunk_data["css"])
 
+			# Island builds disable CSS splitting, so Vite lists the shared stylesheet under its own key.
+			if "style.css" in manifest:
+				result["stylesheets"].append(f"{base_path}{manifest['style.css']['file']}")
+
 			return result
 
 		except Exception as e:
 			frappe.log_error(f"Error reading manifest for app {self.name}: {e!s}")
 			return None
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def enable_app_export(self, target_app: str):
 		frappe.has_permission(self.doctype, "write", self.name, throw=True)
 		validate_installed_app(target_app)
@@ -440,13 +449,13 @@ class StudioApp(WebsiteGenerator):
 			frappe.get_doc("Studio Page", page_name).export_script_to_file()
 		export_db_files_to_disk(self)
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["GET", "POST"])
 	def get_discarded_export_files(self) -> list[str]:
 		"""List export files that disabling export cannot preserve in the database."""
 		self.check_permission("write")
 		return discarded_export_files(self)
 
-	@frappe.whitelist()
+	@frappe.whitelist(methods=["POST"])
 	def disable_app_export(self, confirm_discarded: bool = False):
 		discarded = discarded_export_files(self)
 		if discarded and not sbool(confirm_discarded):

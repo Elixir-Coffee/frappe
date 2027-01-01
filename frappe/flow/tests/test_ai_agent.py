@@ -427,6 +427,18 @@ class TestAgent(IntegrationTestCase):
 		agent = {"title": "Desk Agent", "model": self.model.name, "instructions": "Mine to edit."}
 		frappe.get_doc({"doctype": "Flow Agent", **agent, "tools": [{"tool": "frappe/close_todo"}]}).insert()
 
+	def test_chat_access_is_synced_and_public_still_means_guests(self):
+		def chat_access(**fields) -> str:
+			return frappe.db.get_value("Flow Agent", self.synced(**fields).name, "chat_access")
+
+		self.assertEqual(chat_access(), "Flow Users")
+		self.assertEqual(chat_access(chat_access="Website Users"), "Website Users")
+		with self.assertWarnsRegex(Warning, "chat_access"):
+			self.assertEqual(chat_access(public=True), "Guests")
+		self.assertEqual(chat_access(), "Flow Users")
+		with self.assertRaises(frappe.ValidationError):
+			self.agent(public=True, chat_access="Website Users")
+
 	def test_sync_binds_knowledge_bases_and_sub_agents(self):
 		frappe.db.set_single_value("Flow Knowledge Settings", "embedding_model", self.model.name)
 		frappe.clear_document_cache("Flow Knowledge Settings", "Flow Knowledge Settings")
@@ -478,7 +490,7 @@ class TestAgent(IntegrationTestCase):
 		from frappe.patches.v17_0.name_flow_app_rows_after_their_app import execute
 
 		# as the syncs wrote them before
-		sync_builtin_assistant(self.model.name)
+		sync_builtin_assistant()
 		for doctype, name, old_name in (
 			("Flow Tool", "frappe/read_records", "read_records"),
 			("Flow Tool", "frappe/load_skill", "load_skill"),
@@ -555,7 +567,7 @@ class TestAgent(IntegrationTestCase):
 			frappe.get_all("Flow Agent Tool", {"parent": ASSISTANT_AGENT_NAME}, pluck="tool"),
 		)
 
-		sync_builtin_assistant(self.model.name)
+		sync_builtin_assistant()
 		with self.hooked("flow_agents", "hooked_agents"):
 			sync_agents()
 		for doctype, filters in (

@@ -8,11 +8,11 @@ import { studioVariables } from "@/runtime/data/studioVariables"
 import { hasBuiltPageScript, loadBuiltPageScript } from "@/runtime/data/studioPageScripts"
 import { compilePageScript } from "@/runtime/browserRuntime/appRuntime"
 import * as globalUtils from "@/runtime/utils/globalUtils"
-import { useSocket } from "@/runtime/socket"
+import type { Socket } from "socket.io-client"
 import { getInitialVariableValue, setValueInObject } from "@/runtime/utils/helpers"
 import { isDynamicValue, normalizeDynamicValue } from "@/runtime/utils/code"
 import { DYNAMIC_EXPRESSION_CONTENT_REGEX } from "@/runtime/utils/constants"
-import { isFunctionExpression, toOptionalChaining } from "@/runtime/utils/parseCode"
+import { getPathParts, isFunctionExpression, toOptionalChaining } from "@/runtime/utils/parseCode"
 import type {
 	Filters,
 	Resource,
@@ -31,6 +31,9 @@ import type { Router, RouteLocationNormalized } from "vue-router"
 export function createPageScope(
 	routeObject: Ref<ComputedRef | RouteLocationNormalized | undefined>,
 	routerObject: Ref<Router | Readonly<Router> | undefined>,
+	registeredComponents: Record<string, any> = {},
+	socket: Socket | null = null,
+	boot?: Record<string, unknown>,
 ) {
 	const resources = ref<Record<string, Resource>>({})
 	const variables = ref<Record<string, any>>({})
@@ -349,7 +352,7 @@ export function createPageScope(
 	}
 
 	function getValueFromVariable(variablePath: string, localContext: ExpressionEvaluationContext = {}) {
-		const [name, ...path] = variablePath.split(".")
+		const [name, ...path] = getVariablePathParts(variablePath)
 		const value = findValue(name, [localContext, pageScriptBindings.value, variables.value])
 		return path.reduce((current, key) => (current && typeof current === "object" ? current[key] : null), value)
 	}
@@ -362,25 +365,34 @@ export function createPageScope(
 		localContext?: ExpressionEvaluationContext,
 		componentBindings?: Record<string, any>,
 	) {
-		const pathParts = variablePath.split(".")
+		const pathParts = getVariablePathParts(variablePath)
 		const rootKey = pathParts[0]
-		if (setValueInRef(componentBindings?.[rootKey], pathParts, value)) return
+		if (setValueInBinding(componentBindings?.[rootKey], pathParts, value)) return
 		if (localContext && localContext[rootKey] !== undefined) {
-			setValueInObject(localContext, variablePath, value)
+			setValueInObject(localContext, pathParts, value)
 			return
 		}
-		if (setValueInRef(pageScriptBindings.value[rootKey], pathParts, value)) return
-		setValueInObject(variables.value, variablePath, value)
+		if (setValueInBinding(pageScriptBindings.value[rootKey], pathParts, value)) return
+		setValueInObject(variables.value, pathParts, value)
 	}
 
-	function setValueInRef(binding: unknown, pathParts: string[], value: any): boolean {
-		if (!isRef(binding)) return false
-		if (pathParts.length === 1) {
-			binding.value = value
-		} else {
-			setValueInObject(binding.value as Record<string, any>, pathParts.slice(1).join("."), value)
+	function setValueInBinding(binding: unknown, pathParts: string[], value: any): boolean {
+		const fieldPath = pathParts.slice(1)
+		if (isRef(binding)) {
+			if (fieldPath.length) setValueInObject(binding.value as Record<string, any>, fieldPath, value)
+			else binding.value = value
+			return true
 		}
-		return true
+		if (fieldPath.length && binding && typeof binding === "object") {
+			setValueInObject(binding as Record<string, any>, fieldPath, value)
+			return true
+		}
+		return false
+	}
+
+	// the Variables menu saves a dot path such as `rows.0.name`, which is not a JS member chain
+	function getVariablePathParts(variablePath: string): string[] {
+		return getPathParts(variablePath) ?? variablePath.split(".")
 	}
 
 	// PAGE SCRIPT
@@ -462,10 +474,13 @@ export function createPageScope(
 	}
 
 	// SCRIPT CONTEXTS
-	const contextValues = {
-		get socket() {
-			return useSocket()
+	const appGlobals = {
+		get boot() {
+			return boot ?? window.boot
 		},
+	}
+	const contextValues = {
+		socket,
 		get route() {
 			return unref(routeObject.value)
 		},
@@ -477,7 +492,15 @@ export function createPageScope(
 	// Look up names on demand so each binding tracks only the values it reads.
 	// Spreading the sources would make every variable a dependency of every binding.
 	function getEvaluationContext(localContext: ExpressionEvaluationContext = {}) {
-		const sources = [localContext, contextValues, globalUtils, pageScriptBindings.value, resources.value, variables.value]
+		const sources = [
+			localContext,
+			contextValues,
+			globalUtils,
+			pageScriptBindings.value,
+			resources.value,
+			variables.value,
+			appGlobals,
+		]
 		return new Proxy(
 			{},
 			{
@@ -492,11 +515,12 @@ export function createPageScope(
 		const variablesRefs = toRefs(variables.value)
 		// Resources and currentRoute are proxies so scripts can destructure them once and still see the current values
 		return {
+			...appGlobals,
 			...variablesRefs,
 			...currentResourceProxies(),
 			...pageScriptBindings.value,
 			...globalUtils,
-			socket: useSocket(),
+			socket,
 			route: currentRoute,
 			router: routerObject.value,
 		}
@@ -640,7 +664,6 @@ export function createPageScope(
 		 * Convert a function string to an actual function
 		 * Used for component props that have function values
 		 */
-		const registeredComponents = window.__APP_COMPONENTS__ || {}
 
 		try {
 			const fn = new Function(

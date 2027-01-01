@@ -14,7 +14,7 @@ A print format is a `Print Format` document linked to a DocType. There are two k
 
 Prefer an editor format. When one part needs custom markup, put an HTML block in an editor format instead of writing the whole format in Jinja.
 
-Read [LAYOUT.md](LAYOUT.md) for every key of the layout JSON before you write one.
+Read both before you write a layout: [DESIGN.md](DESIGN.md) to decide what the page should look like, and [LAYOUT.md](LAYOUT.md) for every key of the layout JSON. When the DocType belongs to another app and that app has its own print skill, read that too: it names the fields to print.
 
 Take every `fieldname`, `fieldtype`, `label` and child table `options` from `frappe.get_meta(doctype)`, including fields you read in Jinja. A wrong name in `global_variables` stops the whole print with an error.
 
@@ -42,6 +42,10 @@ pf.insert()
 - Only `name` and `doc_type` are needed. `module` is filled from the DocType when left out. Everything else in the example is optional.
 - Margins are in mm. `font` is a Google Fonts family name; empty or `Default` prints Inter. `font_size` is in px, default 14.
 - `page_number` is one of `Hide`, `Top Left`, `Top Center`, `Top Right`, `Bottom Left`, `Bottom Center`, `Bottom Right`. Default `Hide`.
+- `css` holds custom CSS for the whole format. Use it only for what no layout key can do.
+- `absolute_value = 1` prints negative amounts and quantities as positive, for credit notes and returns.
+- `pdf_standard` (`PDF/A-2b` or `PDF/A-3b`) makes an archive PDF. It needs the `Typst` renderer and does not work with `copies`.
+- `paper_size`, `paper_width` and `paper_height` are for custom Jinja formats. An editor format takes its paper from the layout's `page` key.
 - Write `format_data` only. `draft_data` holds unsaved editor edits and must stay empty.
 - In an app, export the format as a standard format (`standard = "Yes"`, developer mode) so its JSON lands in `<app>/<module>/print_format/<name>/`.
 
@@ -76,6 +80,15 @@ frappe.get_doc({
 
 The template gets `doc`. Use `doc.get_formatted("fieldname")` for values so currency, dates and numbers follow the user's settings. `validate_template` checks the Jinja on save.
 
+`get_qr_code(value)` and `get_barcode(value, barcode_format="CODE128", show_text=True)` return an SVG data URI, or an empty string when the value cannot be encoded:
+
+```html
+{% set qr = get_qr_code(doc.name) %}
+{% if qr %}<img src="{{ qr }}" style="width: 30mm">{% endif %}
+```
+
+`barcode_format` is one of the `LINEAR_BARCODE_FORMATS` in `frappe/utils/print_format_generator.py`, or `QR`. Set a width: the QR SVG has none of its own. An app that defines a Jinja method with the same name replaces these, arguments included.
+
 ## Check your work
 
 Always render the format and look at the result. Never hand over a format you did not render.
@@ -85,6 +98,8 @@ html = frappe.get_print("Sales Invoice", name, print_format="Example Invoice")
 pdf = frappe.get_print("Sales Invoice", name, print_format="Example Invoice", as_pdf=True)
 open("/tmp/example.pdf", "wb").write(pdf)
 ```
+
+Where you cannot open files, as in Flow, render only the HTML, check that every value is in it, and tell the user that you did not see the page.
 
 Then check:
 

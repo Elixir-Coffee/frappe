@@ -18,6 +18,7 @@
   "disabled",
   "pdf_generator",
   "pdf_standard",
+  "save_pdf_on_submit",
   "paper_size",
   "paper_width",
   "paper_height",
@@ -42,6 +43,8 @@
   "value_color",
   "page_number",
   "show_label_colon",
+  "copies_section",
+  "copies",
   "access_section",
   "roles",
   "css_section",
@@ -149,7 +152,7 @@
    "fieldname": "html",
    "fieldtype": "Code",
    "label": "HTML",
-   "mandatory_depends_on": "eval: doc.custom_format",
+   "mandatory_depends_on": "eval:doc.custom_format && !doc.raw_printing",
    "oldfieldname": "html",
    "oldfieldtype": "Text Editor",
    "options": "Jinja"
@@ -416,12 +419,35 @@
    "fieldtype": "Select",
    "label": "PDF Standard",
    "options": "\nPDF/A-2b\nPDF/A-3b"
+  },
+  {
+   "depends_on": "eval:doc.print_format_for != \"Report\" && !doc.raw_printing",
+   "fieldname": "copies_section",
+   "fieldtype": "Section Break",
+   "label": "Copies"
+  },
+  {
+   "description": "Prints one copy per row, with its label available as copy_label",
+   "fieldname": "copies",
+   "fieldtype": "Table",
+   "label": "Copies",
+   "options": "Print Format Copy"
+  },
+  {
+   "default": "0",
+   "depends_on": "eval:doc.save_pdf_on_submit || (doc.print_format_for == \"DocType\" && !doc.raw_printing)",
+   "description": "Saves the PDF when the document is submitted and uses it for reprints.",
+   "fieldname": "save_pdf_on_submit",
+   "fieldtype": "Check",
+   "label": "Save PDF on Submit",
+   "no_copy": 1
   }
  ],
  "icon": "printer",
  "idx": 1,
+ "link_display_mode": "Search",
  "links": [],
- "modified": "2026-11-22 20:28:18.722645",
+ "modified": "2026-12-21 16:14:19.865506",
  "modified_by": "Administrator",
  "module": "Printing",
  "name": "Print Format",

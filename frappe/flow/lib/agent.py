@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 import frappe
 from frappe import _
+from frappe.deprecation_dumpster import deprecation_warning
 from frappe.flow.lib.tool import Tool
 from frappe.flow.utils.system_generated import log_skipped, skip_if_invalid
 
@@ -71,14 +72,17 @@ class Agent:
 	Constructing one touches nothing. `sync()` writes the definition to the site as a
 	system-generated Flow Agent doc, plus an Imported Flow Tool for each `@tool` function;
 	Flow does that for the agents listed under the `flow_agents` hook. The desk can enable or
-	disable them and switch the agent's model, nothing else. Tools must be module-level
+	disable them and switch the agent's model, nothing else. Without a `model`, or with one the
+	site lacks, the agent runs on the site's default model. Tools must be module-level
 	functions in an installed app, since the flow server calls them back by import path.
 	The model calls them `<app>__<tool name>`, like `crm__read_records`.
 	`sub_agents` are Agents this one may hand a task to; they are synced before it.
 	`skills` are Flow Skill names. One without an app prefix, like `onboarding`, is this app's
 	skill if it ships one, else the site's skill of that name.
-	`public` opens the agent to people who are not signed in, through Flow's guest API. Their
-	chats run its tools without asking for approval, as a trigger's do.
+	`chat_access` is who can chat with it: "Flow Users" (the default), "Website Users" (anyone
+	signed in) or "Guests" (anyone, with tools run as Guest). The last two use the guest API, where
+	tools run without asking for approval. `public` is deprecated: use `chat_access="Guests"`.
+	`session_retention_days` deletes each chat with the agent once it is idle that long.
 	The doc is named and titled `<app>/<name>`, after the app whose code builds the Agent.
 	"""
 
@@ -86,7 +90,7 @@ class Agent:
 		self,
 		*,
 		name: str,
-		model: str,
+		model: str | None = None,
 		instructions: str,
 		description: str = "",
 		tools: list[Tool] | None = None,
@@ -96,9 +100,19 @@ class Agent:
 		max_iterations: int = DEFAULT_MAX_ITERATIONS,
 		auto_approve: bool = False,
 		public: bool = False,
+		chat_access: str | None = None,
+		session_retention_days: int = 0,
 	):
 		if knowledge and not isinstance(knowledge, list):
 			knowledge = [knowledge]
+		if public:
+			deprecation_warning("2026-12-23", "v17", 'Use `chat_access="Guests"` instead of `public=True`.')
+			if chat_access not in (None, "Guests"):
+				frappe.throw(
+					_("Agent {0} is public, so its chat_access can only be Guests.").format(name),
+					title=_("Invalid Chat Access"),
+				)
+			chat_access = "Guests"
 		# the calling module's app, found the way namedtuple finds its module
 		self.app = sys._getframe(1).f_globals["__name__"].split(".", 1)[0]
 		self.name = f"{self.app}/{name}"
@@ -111,11 +125,13 @@ class Agent:
 		self.sub_agents = list(sub_agents or [])
 		self.max_iterations = max_iterations
 		self.auto_approve = auto_approve
-		self.public = public
+		self.chat_access = chat_access or "Flow Users"
+		self.session_retention_days = session_retention_days
 
 	def sync(self) -> None:
 		"""Write this definition to the site. The model is set only when the doc is created,
-		or when its model is gone: switching it otherwise is the site's choice."""
+		or when its model is gone: switching or clearing it otherwise is the site's choice."""
+		model = self.model if self.model and frappe.db.exists("Flow Model", self.model) else None
 		for child in self.sub_agents:
 			child.sync()
 		if frappe.db.exists("Flow Agent", self.name):
@@ -125,15 +141,16 @@ class Agent:
 					_("Flow Agent {0} already exists and is not owned by code.").format(self.name),
 					title=_("Agent Conflict"),
 				)
-			if not frappe.db.exists("Flow Model", doc.model):
-				doc.model = self.model
+			if doc.model and not frappe.db.exists("Flow Model", doc.model):
+				doc.model = model
 		else:
-			doc = frappe.get_doc({"doctype": "Flow Agent", "title": self.name, "model": self.model})
+			doc = frappe.get_doc({"doctype": "Flow Agent", "title": self.name, "model": model})
 		doc.app = self.app
 		doc.description = self.description
 		doc.instructions = self.instructions
 		doc.max_iterations = self.max_iterations
-		doc.public = int(self.public)
+		doc.chat_access = self.chat_access
+		doc.session_retention_days = self.session_retention_days
 		doc.is_system_generated = 1
 		doc.set("tools", [{"tool": _ensure_tool(tool)} for tool in self.tools])
 		doc.set("knowledge_bases", [{"knowledge_base": kb.name} for kb in self.knowledge])

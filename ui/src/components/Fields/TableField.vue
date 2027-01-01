@@ -183,6 +183,7 @@ import {
 	CommitKey,
 	DocKey,
 	FieldErrorsKey,
+	FieldLabelKey,
 	NO_COMMIT,
 	ParentDocKey,
 	TableSettingsKey,
@@ -212,6 +213,14 @@ const resolveField = inject(ResolveFieldKey)!;
 // currency formatting from the grid. Null at the top level.
 const parentDoc = inject(DocKey, null);
 provide(ParentDocKey, parentDoc);
+
+// A cell names its row's fields; one on the parent is the provider's above.
+const parentLabel = inject(FieldLabelKey, null);
+provide(FieldLabelKey, (fieldname) => {
+	const { childFields = [], childLayout = [] } = props.field;
+	const fields = [...childFields, ...layoutFields(childLayout)];
+	return fields.find((f) => f.fieldname === fieldname)?.label ?? parentLabel?.(fieldname);
+});
 
 const commit = inject(CommitKey, NO_COMMIT);
 
@@ -604,7 +613,8 @@ function cardText(field: FieldNode, row: Record<string, any>): string {
 	const value = row[field.fieldname];
 	if (isSummaryField(field)) return cellSummary(field, value, row);
 	const unset = value == null || value === "";
-	const shown = unset && NUMBER_FIELDTYPES.includes(field.fieldtype) ? 0 : value;
+	const zero = unset && !field.masked && NUMBER_FIELDTYPES.includes(field.fieldtype);
+	const shown = zero ? 0 : value;
 	return display(field, shown, { doc: parentDoc?.value, row, parentDoc: parentDoc?.value });
 }
 

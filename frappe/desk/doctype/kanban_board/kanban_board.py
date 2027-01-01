@@ -223,44 +223,22 @@ def default_image_field(doctype: str) -> str | None:
 
 def default_card_fieldnames(doctype: str) -> list[str]:
 	"""In-list-view fields, else mandatory ones; the page picks the same when the table is empty."""
-	from frappe.model import no_value_fields, table_fields
-
 	meta = frappe.get_meta(doctype)
-
-	def usable(df):
-		return (
-			df.fieldtype not in no_value_fields
-			and df.fieldtype not in table_fields
-			and df.fieldtype != "Check"
-			and not df.hidden
-		)
-
-	fieldnames = [df.fieldname for df in meta.fields if df.in_list_view and usable(df)]
-	if not fieldnames:
-		fieldnames = [df.fieldname for df in meta.fields if df.reqd and usable(df)]
-	return fieldnames[:6]
+	fields = meta.get_display_fields(
+		"in_list_view", usable=lambda df: df.fieldtype != "Check" and not df.hidden
+	)
+	return [df.fieldname for df in fields][:6]
 
 
 def default_preview_fieldnames(doctype: str) -> list[str]:
 	"""Same source as link previews: in-preview fields, else mandatory ones."""
-	from frappe.model import no_value_fields, table_fields
-
 	meta = frappe.get_meta(doctype)
 	skip = {meta.get_title_field(), meta.image_field, "name"}
-
-	def usable(df):
-		return (
-			df.fieldtype not in no_value_fields
-			and df.fieldtype not in table_fields
-			and df.fieldtype != "Check"
-			and not df.hidden
-			and df.fieldname not in skip
-		)
-
-	fieldnames = [df.fieldname for df in meta.fields if df.in_preview and usable(df)]
-	if not fieldnames:
-		fieldnames = [df.fieldname for df in meta.fields if df.reqd and usable(df)]
-	return fieldnames[:6]
+	fields = meta.get_display_fields(
+		"in_preview",
+		usable=lambda df: df.fieldtype != "Check" and not df.hidden and df.fieldname not in skip,
+	)
+	return [df.fieldname for df in fields][:6]
 
 
 def default_group_by_fieldnames(doctype: str) -> list[str]:
@@ -288,7 +266,7 @@ def has_permission(doc, ptype, user):
 	return False
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_kanban_boards(doctype: str):
 	"""Get Kanban Boards for doctype to show in List View"""
 	return frappe.get_list(
@@ -422,7 +400,7 @@ def get_kanban_column_counts(
 	return counts
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 @frappe.read_only()
 def get_kanban_board_data():
 	"""First load: total per column + first page of cards (default 50 each)."""
@@ -458,7 +436,7 @@ def validate_kanban_group_by(board, group_by: str):
 		frappe.throw(_("Invalid group field"), title=_("Kanban Board"))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 @frappe.read_only()
 def get_kanban_group_values(board_name: str, group_by: str, filters: str | list | None = None):
 	"""Lane values with counts, most cards first, capped so a Link like Customer can't explode the board."""
@@ -522,7 +500,7 @@ def set_link_lane_labels(doctype: str, group_by: str, lanes: list[dict]):
 		lane["label"] = titles.get(lane["value"]) or lane["value"]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 @frappe.read_only()
 def get_kanban_column_page():
 	"""Load the next chunk of cards for one column (scroll up or down).
@@ -551,7 +529,7 @@ def get_kanban_column_page():
 	return {"total": total, "cards": cards}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_column(board_name: str, column_title: str):
 	"""Adds new column to Kanban Board"""
 	doc = frappe.get_doc("Kanban Board", board_name)
@@ -565,7 +543,7 @@ def add_column(board_name: str, column_title: str):
 	return doc.columns
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def archive_restore_column(board_name: str, column_title: str, status: str):
 	"""Set column's status to status"""
 	doc = frappe.get_doc("Kanban Board", board_name)
@@ -578,7 +556,7 @@ def archive_restore_column(board_name: str, column_title: str, status: str):
 	return doc.columns
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_order(board_name: str, order: str | dict):
 	"""Save the order of cards in columns"""
 	board = frappe.get_doc("Kanban Board", board_name)
@@ -608,7 +586,7 @@ def update_order(board_name: str, order: str | dict):
 	return saved, []
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_order_for_single_card(
 	board_name: str,
 	docname: str,
@@ -679,7 +657,7 @@ def publish_kanban_board_update(board):
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def add_card(board_name: str, docname: str, colname: str):
 	"""Prepend a new card to a column's saved order and notify other sessions."""
 	board = frappe.get_doc("Kanban Board", board_name)
@@ -699,7 +677,7 @@ def add_card(board_name: str, docname: str, colname: str):
 	return saved
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def quick_kanban_board(
 	doctype: str,
 	board_name: str,
@@ -747,7 +725,7 @@ def get_order_for_column(board, colname):
 	return frappe.as_json(frappe.get_list(board.reference_doctype, filters=filters, pluck="name"))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def update_column_order(board_name: str, order: str | list):
 	"""Set the order of columns in Kanban Board"""
 	board = frappe.get_doc("Kanban Board", board_name)
@@ -780,7 +758,7 @@ def update_column_order(board_name: str, order: str | list):
 	return board
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def set_indicator(board_name: str, column_name: str, indicator: str):
 	"""Set the indicator color of column"""
 	board = frappe.get_doc("Kanban Board", board_name)
@@ -794,7 +772,7 @@ def set_indicator(board_name: str, column_name: str, indicator: str):
 	return board
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def save_settings(board_name: str, settings: str | dict) -> Document:
 	settings = frappe.parse_json(settings) or {}
 	doc = frappe.get_doc("Kanban Board", board_name)

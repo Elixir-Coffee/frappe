@@ -85,6 +85,12 @@ export interface FieldMeta {
    * without any gate has no floor to defend.
    */
   permDenied?: boolean;
+  /**
+   * The server masks this field for the reader (DocField `mask`): the value is a
+   * placeholder such as `XXXXXXXX`. The field reads as that plain text, never
+   * through its fieldtype's control or format, and no override makes it editable.
+   */
+  masked?: boolean;
   /** Static read-only; `resolveLayout` may flip this from `readOnlyDependsOn`. */
   readOnly?: boolean;
   /** A `Table` field whose grid offers no way to add a row. */
@@ -153,6 +159,14 @@ export const ParentDocKey: InjectionKey<Ref<Record<string, any>> | null> =
 /** Titles a `Link` value shows before its options load, keyed `Doctype::name`. */
 export const LinkTitlesKey: InjectionKey<Ref<Record<string, string>>> =
   Symbol("FormLayoutLinkTitles");
+
+/**
+ * A field's label by its fieldname, for a control that names a sibling field. `FormLayout` and
+ * `TableField` provide their own fields and ask the provider above for the rest; a host that
+ * draws side panel rows provides its record's.
+ */
+export const FieldLabelKey: InjectionKey<((fieldname: string) => string | undefined) | null> =
+  Symbol("FieldLabel");
 
 /** The mark values a `Link` value shows before it, keyed `Doctype::name`: a colour or an image address. */
 export const LinkMarksKey: InjectionKey<Ref<Record<string, string>>> = Symbol("FormLayoutLinkMarks");

@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 	from frappe.core.doctype.communication.communication import Communication
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def make(
 	doctype: str | None = None,
 	name: str | int | None = None,
@@ -108,6 +108,11 @@ def make(
 
 		print_format_doc = _print_format_doc_or_none(print_format, doctype)
 		print_format = print_format_doc.name if print_format_doc else "Standard"
+
+		if doctype and name:
+			from frappe.www.printview import validate_print_for_docstatus
+
+			validate_print_for_docstatus(frappe.get_doc(doctype, name))
 
 	if raw_html and not (
 		email_template and frappe.get_cached_value("Email Template", email_template, "use_html")
@@ -361,7 +366,7 @@ def update_communication_as_read(name):
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def undo_email_send(communication_name: str):
 	communication = frappe.get_doc("Communication", communication_name)
 

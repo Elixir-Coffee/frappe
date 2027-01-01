@@ -2,8 +2,8 @@
 	<template v-if="isObjectEmpty(componentProps)">
 		<EmptyState v-if="showComponentEditorLink">
 			<span>
-				No editable properties yet. Add inputs inside the
-				<button class="cursor-pointer underline" @click="openComponentEditor">component editor</button>
+				No props yet. Add props in the
+				<button class="cursor-pointer underline" @click="openComponentEditor">component editor</button>.
 			</span>
 		</EmptyState>
 		<EmptyState
@@ -29,6 +29,7 @@
 						isCodeField(config.inputType) || config.inputType === 'textarea' || Boolean(config.editor),
 				}"
 				:isVariableBound="isVariableBound(config.modelValue)"
+				:syncByDefault="isSyncByDefault(propName)"
 			/>
 
 			<Code
@@ -274,10 +275,16 @@ function setProp(propName: string, value: any) {
 	syncConditionalProps()
 }
 
+function removeProp(propName: string) {
+	getEditedBlocks().forEach((block) => block?.removeProp(propName))
+	syncConditionalProps()
+}
+
+const getEditedBlocks = () => (props.multiEdit ? blockController.getSelectedBlocks() : [props.block])
+
 // sync conditional non-registered props like select -> options on FormControl
 function syncConditionalProps() {
-	const blocks = props.multiEdit ? blockController.getSelectedBlocks() : [props.block]
-	blocks.forEach((block) => {
+	getEditedBlocks().forEach((block) => {
 		if (!block) return
 		Object.entries(propConfigs.value).forEach(([propName, config]) => {
 			if (!config.condition) return
@@ -319,7 +326,22 @@ const getFormattedValue = (propName: string) => {
 }
 
 const handlePropUpdate = (propName: string, newValue: any) => {
-	setProp(propName, newValue)
+	// a required prop keeps the empty value, so the component still receives it
+	const isEmpty = newValue === "" || newValue === null || newValue === undefined
+	if (isEmpty && !propConfigs.value[propName]?.required) {
+		removeProp(propName)
+	} else if (!isEmpty && componentProps.value[propName]?.inputType === "number") {
+		setProp(propName, Number(newValue))
+	} else {
+		setProp(propName, newValue)
+	}
+}
+
+// v-model props, while empty: a saved one-way value stays one-way
+const SYNC_BY_DEFAULT_PROPS = ["modelValue", "open"]
+const isSyncByDefault = (propName: string) => {
+	const value = props.block?.componentProps[propName]
+	return SYNC_BY_DEFAULT_PROPS.includes(propName) && (value === undefined || value === null || value === "")
 }
 
 const isVariableBound = (value: any) => {

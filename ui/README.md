@@ -88,6 +88,50 @@ import { Link } from "@framework/ui";
 
 Subpaths work too (via the `./*` export), e.g. `import { FormLayout } from '@framework/ui/FormLayout'`.
 
+### Flow's chat — `@framework/ui/FlowChat`
+
+A frappe-ui app shows Flow's chat on one of its pages by compiling it into its own Vue tree. The chat shows the conversation only, on the app's theme, dialogs and toasts; the app keeps its sidebar, header and address. Desk, and an app that must work without frappe, use the launcher's island instead.
+
+```vue
+<script setup>
+import { FlowChat } from "@framework/ui/FlowChat";
+</script>
+
+<template>
+  <!-- path: the chat's route, such as /s/<session>; asked: the chat the page asked for -->
+  <FlowChat
+    :path="path"
+    :asked="session"
+    @navigate="(to) => (path = to)"
+    @title="(title) => (header.title = title)"
+    @actions="(actions) => (header.actions = actions)"
+  />
+</template>
+```
+
+It needs, beyond the steps above:
+
+- `frameworkUI()` in the Vite config. It resolves the chat's imports against the app, as it does this package's own.
+- Flow's packages, which are optional peers of this package: `@lobehub/icons-static-svg`, `highlight.js` 11, `socket.io-client`, and `@codemirror/lang-json`, `@codemirror/lang-python` and `@codemirror/lint`.
+- Tailwind's `content` to cover the chat's source: `../../frappe/flow/frontend/src/**/*.{vue,js}` and `../../frappe/flow/harness/ui/core/src/**/*.{vue,js}`.
+
+While the chat is on the page, the launcher's panel stays closed, and Cmd/Ctrl+I, `data-flow-toggle` and `window.flow.open({ session })` go to this chat.
+
+### Ask users to reload after an update — `watchForAppUpdate`
+
+A tab that stays open while the site is updated keeps running the old build. `watchForAppUpdate` shows a toast with a Reload button when that happens. Call it once, where the app connects its socket:
+
+```js
+import { watchForAppUpdate } from "@framework/ui";
+
+const stop = watchForAppUpdate(socket, {
+  title: __("CRM has been updated"),
+  bootVersion: window._version_number,
+});
+```
+
+The toast shows on Frappe's `version-update` event, on a socket reconnect when the server's build differs from `bootVersion`, and when Vite cannot load a chunk the update removed. Pages built on Frappe's `base.html` or `desk.html` already set `window._version_number`. Any other page passes `frappe.utils.get_build_version()` from its context. It does nothing on the Vite dev server. The app needs frappe-ui's `<ToastProvider />` or `<FrappeUIProvider>`.
+
 ## Desk islands
 
 An **island** is a Vue UI unit. An app builds it, and a host mounts it in a shadow root. The app owns the bundle. The island carries its own Vue, its own frappe-ui and everything else it imports, so the page needs nothing loaded before the island. Framework owns one **seam**, the contract between a host and the app: a name, a URL and a `mount(el, context)` export. See [the decisions](island/decisions/).
@@ -176,7 +220,7 @@ import Island from "@framework/ui/island/Island.vue";
 </template>
 ```
 
-`name` is the island's name. The component resolves it through `frappe.utils.island.get_island_assets`. Every attribute but `name` and `context` is the island's props object. A change to it updates the island in place. `class` and `style` stay on the host element. `context` is what `useHost()` returns inside the island. The mount contract adds `theme` to it. `@error` fires with the `Error` when a load fails, and the component then renders nothing.
+`name` is the island's name. The component resolves it through `frappe.utils.island.get_island_assets`, which also finds Studio apps published as islands under `frappe.studio.<app_name>`. See [decision 0019](island/decisions/0019-resolve-studio-islands-on-demand.md). Every attribute but `name` and `context` is the island's props object. A change to it updates the island in place. `class` and `style` stay on the host element. `context` is what `useHost()` returns inside the island. The mount contract adds `theme` to it. `@error` fires with the `Error` when a load fails, and the component then renders nothing.
 
 The component imports Vue and nothing else, so an app on an older frappe-ui can still host an island.
 
@@ -219,7 +263,7 @@ const emit = defineEmits(["title", "actions"]);
 
 The island is named `<app>.page.<page name>`, derived from the Page on both sides, so `<Island name="insights.page.sales-dashboard">` hosts the same page inside a frappe-ui app.
 
-**What a page island may import.** Framework builds these, one build for every page on the bench, rooted at `apps/frappe/island-toolchain/`. So a page island compiles against `frappe-ui`, `@framework/ui`, `vue` and what those bring, and nothing of the app's own. See [decision 0013](island/decisions/0013-framework-builds-page-islands.md).
+**What a page island may import.** Framework builds these, one build per app into `sites/assets/<app>/dist/island/pages/`, rooted at `apps/frappe/island-toolchain/`. So a page island compiles against `frappe-ui`, `@framework/ui`, `vue` and what those bring, and nothing of the app's own. See [decision 0013](island/decisions/0013-framework-builds-page-islands.md) and [decision 0018](island/decisions/0018-each-app-builds-its-page-islands.md).
 
 **A page the app draws itself.** A page that needs the app's own components names one of the app's islands instead, in the Page's `island` field:
 
@@ -235,7 +279,7 @@ Framework then builds nothing for the page and scaffolds nothing beside its json
 
 ### CSS
 
-The app ships one stylesheet for all its islands. Tailwind scans the modules the bundle is built from, so there is no `content` option. Under `watch` the scan list is fixed at start-up. A file imported after start-up **fails the build**. Restart the watch to scan it. See [decision 0003](island/decisions/0003-tailwind-scans-the-module-list-not-a-glob.md) and [decision 0004](island/decisions/0004-an-app-ships-one-island-stylesheet.md).
+The app ships one stylesheet for all its islands. Tailwind scans the modules the bundle is built from, so there is no `content` option. Under `watch` every rebuild scans again, so a newly imported file is in the next stylesheet. See [decision 0003](island/decisions/0003-tailwind-scans-the-module-list-not-a-glob.md) and [decision 0004](island/decisions/0004-an-app-ships-one-island-stylesheet.md).
 
 Pass `tailwindPlugins` for the app's own Tailwind plugins, by module specifier. Without them, the app's `@container` variants compile to nothing.
 
