@@ -23,7 +23,7 @@ EMAIL_PAGE_SIZE = 20
 MILESTONE_PAGE_SIZE = 20
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_activity_timeline(
 	doctype: str,
 	name: str | int,
@@ -103,7 +103,7 @@ def parse_visible_types(visible_types) -> tuple[set[str] | None, list[str] | Non
 	return types, version_fields
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_more_email_activities(doctype: str, name: str | int, start: int) -> dict:
 	doc = frappe.get_lazy_doc(doctype, name, check_permission=True)
 	user_info: dict = {}
@@ -113,7 +113,7 @@ def get_more_email_activities(doctype: str, name: str | int, start: int) -> dict
 	return {"activities": emails, "has_more_emails": has_more_emails}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_more_milestone_activities(doctype: str, name: str | int, start: int) -> dict:
 	doc = frappe.get_lazy_doc(doctype, name, check_permission=True)
 	user_info: dict = {}
@@ -205,6 +205,7 @@ def get_email_activities(doc: "Document", user_info: dict, start: int = 0) -> tu
 
 
 def build_email_activities(communications, user_info: dict) -> list[dict]:
+	"""Email rows; data.sentOrReceived is the Communication's "Sent" or "Received", i.e. whether we or the other side wrote it."""
 	out = []
 	for c in communications:
 		info = user_info.get(c.sender) or {}
@@ -227,6 +228,7 @@ def build_email_activities(communications, user_info: dict) -> list[dict]:
 					"bcc": c.bcc,
 					"content": c.content,
 					"deliveryStatus": c.delivery_status,
+					"sentOrReceived": c.sent_or_received,
 					"attachments": parse_email_attachments(c.attachments),
 				},
 			}
@@ -248,6 +250,7 @@ def parse_email_attachments(attachments) -> list[dict]:
 			{
 				"file_url": file_url,
 				"file_name": a.get("file_name") or (file_url.split("/")[-1] if file_url else None),
+				"file_size": a.get("file_size"),
 				"is_private": a.get("is_private"),
 			}
 		)

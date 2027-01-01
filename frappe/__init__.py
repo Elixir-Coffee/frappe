@@ -364,7 +364,7 @@ def init(
 	if not cache or not client_cache:
 		setup_redis_cache_connection()
 
-	setup_module_map(include_all_apps=not (is_request or is_job or frappe.flags.in_migrate))
+	setup_module_map(include_all_apps=not (is_request or is_job))
 
 	local.initialised = True
 
@@ -588,6 +588,7 @@ def get_request_header(key, default=None):
 whitelisted: set[Callable] = set()
 guest_methods: set[Callable] = set()
 xss_safe_methods: set[Callable] = set()
+website_user_methods: set[Callable] = set()
 allowed_http_methods_for_whitelisted_func: dict[Callable, tuple[str, ...]] = {}
 
 
@@ -601,17 +602,32 @@ def _in_request_or_test():
 	return getattr(local, "request", None) or in_test
 
 
-def whitelist(allow_guest=False, xss_safe=False, methods=None, force_types=None, rate_limit=None):
+_NOT_SET = object()
+
+
+def whitelist(
+	allow_guest=False,
+	xss_safe=False,
+	methods=None,
+	force_types=None,
+	rate_limit=_NOT_SET,
+	allow_website_user=False,
+):
 	"""
 	Decorator for whitelisting a function and making it accessible via HTTP.
 	Standard request will be `/api/method/[path.to.method]`
 
 	:param allow_guest: Allow non logged-in user to access this method.
+	:param allow_website_user: Allow Website Users (portal users) to access this method.
+	                           Implied by `allow_guest`. Enforced only for apps that set the
+	                           `enforce_website_user_check` hook.
 	:param methods: Allowed http method to access the method.
 	:param force_types: Method should have type annotations. If unset, defaults to hooks
 						specification.
 	:param rate_limit: Pass `rate_limit=None` on a guest method that is deliberately not rate limited.
 						To rate limit a method, put `@frappe.rate_limiter.rate_limit` below this decorator.
+						In tests, CI and `bench start`, a guest method that does neither, or has no
+						`methods`, raises TypeError.
 
 	Use as:
 
@@ -620,11 +636,13 @@ def whitelist(allow_guest=False, xss_safe=False, methods=None, force_types=None,
 	                pass
 	"""
 
-	if rate_limit is not None:
+	if rate_limit is not _NOT_SET and rate_limit is not None:
 		raise TypeError(
 			"Use the @rate_limit(...) decorator to rate limit a method; "
 			"rate_limit=None only marks a guest method as deliberately not rate limited."
 		)
+
+	declares_methods = bool(methods)
 
 	if not methods:
 		methods = ("GET", "POST", "PUT", "DELETE", "QUERY")
@@ -639,7 +657,16 @@ def whitelist(allow_guest=False, xss_safe=False, methods=None, force_types=None,
 	def innerfn(fn):
 		from frappe.utils.typing_validations import validate_argument_types
 
-		global whitelisted, guest_methods, xss_safe_methods, allowed_http_methods_for_whitelisted_func
+		global whitelisted, guest_methods, xss_safe_methods, website_user_methods
+		global allowed_http_methods_for_whitelisted_func
+
+		if allow_guest and (in_test or _dev_server or os.environ.get("CI")):
+			rate_limited = getattr(fn, "_rate_limited", False)
+			if not declares_methods or rate_limited == (rate_limit is None):
+				raise TypeError(
+					f"Guest method {fn.__module__}.{fn.__qualname__} must pass methods=[...] to "
+					"@frappe.whitelist, and either put @rate_limit(...) below it or pass rate_limit=None."
+				)
 
 		# validate argument types if request is present or in test context
 		fn = validate_argument_types(fn, apply_condition=_in_request_or_test, force_types=force_types)
@@ -653,6 +680,9 @@ def whitelist(allow_guest=False, xss_safe=False, methods=None, force_types=None,
 			if xss_safe:
 				xss_safe_methods.add(fn)
 
+		if allow_guest or allow_website_user:
+			website_user_methods.add(fn)
+
 		return fn
 
 	return innerfn
@@ -660,9 +690,10 @@ def whitelist(allow_guest=False, xss_safe=False, methods=None, force_types=None,
 
 def is_whitelisted(method):
 	from frappe.utils import sanitize_html_payload
+	from frappe.utils.user import is_website_user
 
 	app_name = (method.__module__ or "").split(".", 1)[0]
-	from frappe.apps import get_disabled_apps
+	from frappe.apps import get_disabled_apps, get_installed_apps
 
 	if app_name in get_disabled_apps():
 		throw(_("App {0} is disabled on this site").format(app_name), AppDisabledError)
@@ -676,6 +707,21 @@ def is_whitelisted(method):
 		detail = _("Function {0} is not whitelisted.").format(bold(f"{method.__module__}.{method.__name__}"))
 		msg = f"<p>{summary}</p><div>{detail}</div>"
 		throw(msg, PermissionError, title=_("Method Not Allowed"))
+
+	if (
+		method not in website_user_methods
+		and is_website_user()
+		and (
+			app_name not in get_installed_apps()
+			or any(get_hooks("enforce_website_user_check", app_name=app_name))
+		)
+	):
+		method_path = bold(f"{method.__module__}.{method.__name__}")
+		throw(
+			_("Function {0} is not available to Website Users.").format(method_path),
+			WebsiteUserNotAllowedError,
+			title=_("Method Not Allowed"),
+		)
 
 	if is_guest and method not in xss_safe_methods:
 		# strictly sanitize form_dict

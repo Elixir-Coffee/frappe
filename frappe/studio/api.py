@@ -40,13 +40,32 @@ from frappe.studio.utils import (
 from frappe.utils import sbool, touch_file
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_app_boot(app_name: str) -> dict:
 	app = frappe.read_doc("Studio App", app_name)
 	return app.get_boot()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET"])
+def get_island_app(app_name: str) -> dict:
+	validate_app_viewer_access(app_name)
+	app = frappe.get_doc("Studio App", app_name)
+	if not app.publish_as_island:
+		frappe.throw(_("This app is not published as an island."), frappe.PermissionError)
+
+	pages = frappe.get_all(
+		"Studio Page", {"studio_app": app.name, "published": 1}, ["name", "page_title", "route"]
+	)
+	return {
+		"name": app.name,
+		"route": app.route,
+		"home": app.app_home,
+		"pages": pages,
+		"boot": app.get_boot(),
+	}
+
+
+@frappe.whitelist(methods=["GET", "POST"])
 def get_doctype_fields(doctype: str, with_standard_fields: bool = False) -> list[dict]:
 	frappe.has_permission(doctype, ptype="read", throw=True)
 	excluded_fieldtypes = (set(no_value_fields) | set(display_fieldtypes)) - set(table_fields)
@@ -70,28 +89,20 @@ def get_meta_fields(doctype: str) -> list[frappe._dict]:
 	return fields
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_whitelisted_methods(doctype: str) -> list[str]:
-	from frappe import is_whitelisted
 	from frappe.model.base_document import get_controller
 
 	frappe.has_permission(doctype, ptype="read", throw=True)
 	controller = get_controller(doctype)
-	whitelisted_methods = []
-
-	for method in controller.__dict__:
-		if callable(getattr(controller, method)):
-			try:
-				is_whitelisted(getattr(controller, method))
-				whitelisted_methods.append(method)
-			except Exception:
-				# not whitelisted
-				continue
-
-	return whitelisted_methods
+	return [
+		method
+		for method in controller.__dict__
+		if callable(attr := getattr(controller, method)) and attr in frappe.whitelisted
+	]
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_sort_fields(doctype: str):
 	frappe.has_permission(doctype, ptype="read", throw=True)
 	fields = frappe.get_meta(doctype).fields
@@ -121,19 +132,19 @@ def get_sort_fields(doctype: str):
 	return fields
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 @frappe.read_only()
 def get_component_definition(component: str) -> dict:
 	"""Return the props of a built-in component, for an agent that builds a page."""
 	return components.get_component_definition(component)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def can_use_flow() -> bool:
 	return bool(frappe.has_permission("Flow Session", "read"))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def check_app_permission() -> bool:
 	if frappe.session.user == "Administrator":
 		return True
@@ -204,7 +215,7 @@ def get_custom_vue_components(frappe_app: str, studio_app: str) -> list[dict]:
 	return components
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_studio_page_scripts(frappe_app: str) -> list[dict]:
 	"""Discover exported page scripts (<page>.ts or <page>.js) under <app>/studio/<studio_app>/studio_page/.
 
@@ -246,7 +257,7 @@ def get_studio_page_scripts(frappe_app: str) -> list[dict]:
 	return scripts
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_studio_component(component_id: str, studio_app: str | None = None) -> dict:
 	"""The component that `component_id` means in the app: the app's own, or else the global one."""
 	name = find_component(component_id, studio_app)
@@ -257,7 +268,7 @@ def get_studio_component(component_id: str, studio_app: str | None = None) -> di
 	return doc.as_dict()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def get_studio_component_scripts(frappe_app: str, studio_app: str) -> list[dict]:
 	"""List the component scripts one studio app exports, keyed by the component's id."""
 	frappe.has_permission("Studio Page", ptype="read", throw=True)
@@ -268,7 +279,7 @@ def get_studio_component_scripts(frappe_app: str, studio_app: str) -> list[dict]
 	return find_component_scripts(os.path.join(app_folder, COMPONENT_FOLDER))
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def list_studio_files(frappe_app: str, studio_app: str) -> list[dict]:
 	"""Return the app's editable file tree."""
 	if is_db_app(studio_app):
@@ -282,7 +293,7 @@ def list_studio_files(frappe_app: str, studio_app: str) -> list[dict]:
 	return _build_studio_file_tree(root, root)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def read_studio_file(frappe_app: str, studio_app: str, file_path: str, ignore_missing: bool = False) -> dict:
 	"""Return a file's content plus a hash callers pass back to write_studio_file for conflict checks."""
 	if is_db_app(studio_app):
@@ -305,7 +316,7 @@ def read_studio_file(frappe_app: str, studio_app: str, file_path: str, ignore_mi
 	return {"path": file_path, "content": content, "hash": file_hash(content)}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 @has_page_write_perm()
 def write_studio_file(
 	frappe_app: str, studio_app: str, file_path: str, content: str, known_hash: str | None = None
@@ -339,7 +350,7 @@ def write_studio_file(
 	return {"path": file_path, "hash": file_hash(content)}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 @has_page_write_perm()
 def create_studio_file(frappe_app: str, studio_app: str, file_path: str) -> dict:
 	"""Create an empty editable file (and any parent folders); error if it already exists."""
@@ -361,7 +372,7 @@ def create_studio_file(frappe_app: str, studio_app: str, file_path: str) -> dict
 	return {"path": file_path, "hash": file_hash("")}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 @has_page_write_perm()
 def create_studio_folder(frappe_app: str, studio_app: str, folder_path: str) -> dict:
 	"""Create an empty folder (and any parent folders) in a repository app's folder."""
@@ -376,7 +387,7 @@ def create_studio_folder(frappe_app: str, studio_app: str, folder_path: str) -> 
 	return {"path": folder_path}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 @has_page_write_perm()
 def rename_studio_file(frappe_app: str, studio_app: str, file_path: str, new_path: str) -> dict:
 	"""Rename/move an editable file or a folder within the app folder."""
@@ -411,7 +422,7 @@ def rename_studio_file(frappe_app: str, studio_app: str, file_path: str, new_pat
 	return {"path": new_path}
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 @has_page_write_perm()
 def delete_studio_file(frappe_app: str, studio_app: str, file_path: str) -> None:
 	"""Delete an editable file, or a folder (with its contents), within the app folder."""

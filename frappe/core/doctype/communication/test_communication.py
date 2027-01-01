@@ -14,7 +14,7 @@ from frappe.email import relink
 from frappe.email.doctype.email_account.email_account import EmailAccount
 from frappe.email.doctype.email_queue.email_queue import EmailQueue
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_to_date, get_mail_sender, get_url_to_form, now_datetime
+from frappe.utils import add_to_date, get_mail_sender, get_url_to_form, get_user_by_email, now_datetime
 
 if TYPE_CHECKING:
 	from frappe.contacts.doctype.contact.contact import Contact
@@ -568,6 +568,56 @@ class TestCommunication(IntegrationTestCase):
 			frappe.set_user("Administrator")
 			lh.delete()
 
+	def test_make_rejects_forbidden_print_before_queuing(self):
+		# Attaching a print of a cancelled submittable document that Print Settings forbid
+		# must fail in the request, not succeed and then die silently in the Email Queue.
+		from frappe.core.doctype.doctype.test_doctype import new_doctype
+		from frappe.tests.utils import drop_new_doctypes_on_cleanup
+
+		drop_new_doctypes_on_cleanup(self)
+		dt = new_doctype(
+			is_submittable=1,
+			permissions=[
+				{
+					"role": "System Manager",
+					"read": 1,
+					"create": 1,
+					"submit": 1,
+					"cancel": 1,
+					"email": 1,
+					"print": 1,
+				}
+			],
+		).insert(ignore_permissions=True)
+
+		invoice = frappe.new_doc(dt.name)
+		invoice.insert(ignore_permissions=True)
+		invoice.submit()
+		invoice.cancel()
+
+		sender = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": "priya.nair@example.com",
+				"first_name": "Priya",
+				"roles": [{"role": "System Manager"}],
+			}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User", sender.name, force=True, ignore_missing=True)
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(sender.name)
+
+		with self.change_settings("Print Settings", allow_print_for_cancelled=0):
+			with self.assertRaisesRegex(frappe.PermissionError, "cancelled"):
+				make(
+					doctype=dt.name,
+					name=invoice.name,
+					subject="Payment Receipt",
+					content="The receipt is attached.",
+					print_format="Standard",
+				)
+
 	def test_make_without_reference_requires_create_permission(self):
 		user = frappe.get_doc(
 			{
@@ -708,11 +758,14 @@ class TestCommunicationEmailMixin(IntegrationTestCase):
 		).insert(ignore_permissions=True)
 
 	def new_user(self, email, **user_data):
+		if user := get_user_by_email(email):
+			return frappe.get_doc("User", user)
+
 		user_data.setdefault("first_name", "first_name")
 		user = frappe.new_doc("User")
 		user.email = email
 		user.update(user_data)
-		user.insert(ignore_permissions=True, ignore_if_duplicate=True)
+		user.insert(ignore_permissions=True)
 		return user
 
 	def test_recipients(self):
@@ -978,7 +1031,10 @@ class TestCommunicationEmailMixin(IntegrationTestCase):
 
 
 def create_email_account() -> "EmailAccount":
+	for name in frappe.get_all("Email Account", {"enable_outgoing": 1}, pluck="name"):
+		frappe.db.set_value("Email Account", name, {"default_outgoing": 0, "enable_outgoing": 0})
 	frappe.delete_doc_if_exists("Email Account", "_Test Comm Account 1")
+	frappe.local.outgoing_email_account = {}
 
 	frappe.flags.mute_emails = False
 	frappe.flags.sent_mail = None

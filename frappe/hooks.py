@@ -45,7 +45,6 @@ app_include_js = [
 	"list.bundle.js",
 	"form.bundle.js",
 	"controls.bundle.js",
-	"report.bundle.js",
 	"telemetry.bundle.js",
 ]
 
@@ -260,8 +259,14 @@ doc_events = {
 			"frappe.search.sqlite_search.update_doc_index",
 			"frappe.flow.triggers.dispatch",
 		],
-		"on_submit": "frappe.flow.triggers.dispatch",
-		"after_rename": "frappe.desk.notifications.clear_doctype_notifications",
+		"on_submit": [
+			"frappe.flow.triggers.dispatch",
+			"frappe.printing.doctype.stored_print.stored_print.store_on_submit",
+		],
+		"after_rename": [
+			"frappe.desk.notifications.clear_doctype_notifications",
+			"frappe.printing.doctype.stored_print.stored_print.end_on_rename",
+		],
 		"on_cancel": [
 			"frappe.desk.notifications.clear_doctype_notifications",
 			"frappe.workflow.doctype.workflow_action.workflow_action.process_workflow_actions",
@@ -273,6 +278,7 @@ doc_events = {
 			"frappe.workflow.doctype.workflow_action.workflow_action.process_workflow_actions",
 			"frappe.search.sqlite_search.delete_doc_index",
 			"frappe.core.doctype.attachment_queue.attachment_queue.unlink_deleted_document",
+			"frappe.printing.doctype.stored_print.stored_print.delete_on_trash",
 			"frappe.flow.triggers.dispatch",
 		],
 		"on_update_after_submit": [
@@ -280,6 +286,7 @@ doc_events = {
 			"frappe.automation.doctype.assignment_rule.assignment_rule.apply",
 			"frappe.automation.doctype.assignment_rule.assignment_rule.update_due_date",
 			"frappe.core.doctype.file.utils.attach_files_to_document",
+			"frappe.printing.doctype.stored_print.stored_print.store_on_update_after_submit",
 		],
 		"on_change": [
 			"frappe.automation.doctype.milestone_tracker.milestone_tracker.evaluate_milestone",
@@ -345,6 +352,7 @@ scheduler_events = {
 	],
 	"hourly": [
 		"frappe.automation_engine.scheduler.process_date_based",
+		"frappe.integrations.frappe_providers.trial_feedback.retry_pending_feedback",
 	],
 	# Maintenance queue happen roughly once an hour but don't align with wall-clock time of *:00
 	# Use these for when you don't care about when the job runs but just need some guarantee for
@@ -419,8 +427,6 @@ after_migrate = [
 	"frappe.flow.lib.trigger.sync_triggers",
 	"frappe.flow.daemon.lifecycle.after_migrate",
 ]
-
-otp_methods = ["OTP App", "Email", "SMS"]
 
 user_data_fields = [
 	{"doctype": "Access Log", "strict": True},
@@ -503,6 +509,10 @@ global_search_doctypes = {
 	]
 }
 
+# Temporary: deny Website Users on this app's methods without `allow_website_user`.
+# Every app sets it until the check is always on.
+enforce_website_user_check = True
+
 override_whitelisted_methods = {
 	# Legacy File APIs
 	"frappe.utils.file_manager.download_file": "download_file",
@@ -533,6 +543,7 @@ ignore_links_on_delete = [
 	"Email Unsubscribe",
 	"Activity Log",
 	"File",
+	"Stored Print",
 	"Version",
 	"Document Follow",
 	"Comment",
@@ -669,6 +680,7 @@ persistent_cache_keys = [
 	"rate-limit-counter-*",
 	"rl:*",
 	"concurrency:*",
+	"2fa_used_totp:*",
 	"pulse-client:*",
 ]
 
@@ -693,11 +705,7 @@ expose_discovery_source = True
 # 	if doc.someapp_dashboard:
 # 		doc.set_onload("island", {"name": "someapp.dashboard", "props": {...}})
 
-# A `Page` of type "Frappe UI" is drawn by an island too, and needs no line of
-# Python. Framework builds those islands for every app on the bench, in one
-# build, after any app's assets are built.
 after_app_build = [
-	"frappe.bundler.build_page_islands",
 	# exported studio apps of the built apps; the editor itself is built by esbuild
 	"frappe.studio.build.after_app_build",
 ]

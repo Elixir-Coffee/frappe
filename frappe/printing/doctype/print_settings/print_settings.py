@@ -68,6 +68,7 @@ class PrintSettings(Document):
 		print_style: DF.Link | None
 		repeat_header_footer: DF.Check
 		send_print_as_pdf: DF.Check
+		tagged_pdf: DF.Check
 		with_letterhead: DF.Check
 	# end: auto-generated types
 
@@ -79,6 +80,6 @@ class PrintSettings(Document):
 		frappe.clear_cache()
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["GET", "POST"])
 def is_print_server_enabled():
 	return frappe.get_single_value("Print Settings", "enable_print_server")

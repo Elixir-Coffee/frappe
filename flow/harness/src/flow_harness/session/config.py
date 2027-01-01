@@ -3,12 +3,15 @@ importing the session lifecycle (which imports the loop)."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from flow_harness.events import ReasoningEffort
+
+# a custom provider's API (`model.providers.builtin.APIS`)
+ProviderApi = Literal["chat_completions", "anthropic_messages", "responses", "gemini"]
 
 # the sub-agent every session has: a copy of the caller with a fresh context
 GENERAL_AGENT = "general"
@@ -44,7 +47,8 @@ class SessionConfig(BaseModel):
 		extension_tools: Extension tools available to the agent; None means every loaded one.
 		client_tools: Schemas registered by a client.
 		callback_url: Where client tools and opted-in run terminals are dispatched.
-		callback_token: Shared secret sent as X-Harness-Token on callbacks.
+		callback_token: Shared secret sent as X-Harness-Token on callbacks; a site's
+			session sends the site's current token instead.
 		callback_headers: Extra headers sent on every callback, for a host that routes by one.
 		callback_timeout: Seconds to wait for a callback to answer.
 		notify_run_ended: Report durable run terminals through callback_url.
@@ -53,6 +57,8 @@ class SessionConfig(BaseModel):
 		api_key: Client-supplied model API key, used instead of the daemon's credential
 			store. Redacted in API responses.
 		api_base: Endpoint override that travels with `api_key`.
+		api: The API of a provider Flow does not know, served at `api_base`: `chat_completions`,
+			`anthropic_messages`, `responses` or `gemini`.
 		model_params: Extra provider params sent with every model call.
 		small_model: The model for side jobs such as the title; None uses `model`.
 		suggest_replies: After a run ends, offer the user a few next messages.
@@ -102,6 +108,7 @@ class SessionConfig(BaseModel):
 	credential_id: str | None = None
 	api_key: str | None = None
 	api_base: str | None = None
+	api: ProviderApi | None = None
 	model_params: dict[str, Any] = Field(default_factory=dict)
 	small_model: SmallModelConfig | None = None
 	suggest_replies: bool = False
@@ -117,6 +124,7 @@ class SessionConfig(BaseModel):
 	max_turns: int = 500
 	token_budget: int | None = Field(default=None, gt=0)
 	stream: bool = True
+	_read_site_token: Callable[[], str | None] | None = PrivateAttr(default=None)  # set by the store
 
 	@model_validator(mode="after")
 	def _check_agents(self) -> SessionConfig:
@@ -146,6 +154,7 @@ class SmallModelConfig(BaseModel):
 		api_key: Client-supplied model API key that replaces the daemon's credential
 			store. Redacted in API responses.
 		api_base: Endpoint override that travels with `api_key`.
+		api: The API of a provider Flow does not know.
 		model_params: Extra provider params for its calls.
 	"""
 
@@ -154,6 +163,7 @@ class SmallModelConfig(BaseModel):
 	model: str = Field(min_length=1)
 	api_key: str | None = None
 	api_base: str | None = None
+	api: ProviderApi | None = None
 	model_params: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -167,6 +177,7 @@ class SubagentConfig(BaseModel):
 		api_key: Client-supplied model API key that replaces the daemon's credential
 			store. Redacted in API responses.
 		api_base: Endpoint override that travels with `api_key`.
+		api: The API of a provider Flow does not know.
 		model_params: Extra provider params for the child's model calls; like `api_key`,
 			never inherited once the child sets its own model.
 		reasoning_effort: How hard the model should think.
@@ -186,6 +197,7 @@ class SubagentConfig(BaseModel):
 	model: str | None = None
 	api_key: str | None = None
 	api_base: str | None = None
+	api: ProviderApi | None = None
 	model_params: dict[str, Any] | None = None
 	reasoning_effort: ReasoningEffort | None = None
 	system_prompt: str | None = None

@@ -246,6 +246,11 @@ class TestFilters(IntegrationTestCase):
 		}
 		self.assertFalse(evaluate_filters(doc, [("last_password_reset_date", "Timespan", "today")]))
 
+	def test_time_comparison(self):
+		self.assertFalse(compare(time(8), "=", time(9), "Time"))
+		self.assertTrue(compare(time(8), "<", "09:00:00", "Time"))
+		self.assertTrue(compare(time(8, microsecond=1), "=", timedelta(hours=8, microseconds=1), "Time"))
+
 	def test_between_operator(self):
 		"""Test 'between' operator for inclusive range checks."""
 		# Numbers
@@ -286,6 +291,29 @@ class TestFilters(IntegrationTestCase):
 		self.assertTrue(evaluate_filters(doc, [("birth_date", "between", ["2024-01-01", "2024-12-31"])]))
 		self.assertTrue(evaluate_filters(doc, [("birth_date", "Between", ["2024-01-01", "2024-12-31"])]))
 		self.assertFalse(evaluate_filters(doc, [("birth_date", "between", ["2025-01-01", "2025-12-31"])]))
+
+	def test_between_iso_datetime_bounds(self):
+		bounds = ["2024-12-31T11:00:00", "2024-12-31T12:00:00"]
+		self.assertFalse(compare("2024-12-31 10:59:59", "between", bounds, "Datetime"))
+		self.assertTrue(compare("2024-12-31 11:00:00", "between", bounds, "Datetime"))
+		self.assertTrue(compare("2024-12-31 12:00:00", "between", bounds, "Datetime"))
+		self.assertFalse(compare("2024-12-31 12:00:01", "between", bounds, "Datetime"))
+
+	def test_between_datetime_bounds_with_timezone_offset(self):
+		with self.change_settings("System Settings", time_zone="Asia/Kolkata"):
+			utc_bounds = ["2024-12-31T11:00:00.000Z", "2024-12-31T12:00:00.000Z"]
+			self.assertFalse(compare("2024-12-31 11:00:00", "between", utc_bounds, "Datetime"))
+			self.assertTrue(compare("2024-12-31 16:30:00", "between", utc_bounds, "Datetime"))
+			self.assertTrue(compare("2024-12-31 17:30:00", "between", utc_bounds, "Datetime"))
+			self.assertFalse(compare("2024-12-31 17:30:01", "between", utc_bounds, "Datetime"))
+
+			offset_bounds = ["2024-12-31 11:00:00+05:30", "2024-12-31 12:00:00+05:30"]
+			self.assertTrue(compare("2024-12-31 11:00:00", "between", offset_bounds, "Datetime"))
+			self.assertFalse(compare("2024-12-31 12:00:01", "between", offset_bounds, "Datetime"))
+
+			utc_offset_bounds = ["2024-12-31 11:00:00+00:00", "2024-12-31 12:00:00+00:00"]
+			self.assertTrue(compare("2024-12-31 11:30:00+00:00", "between", utc_offset_bounds, "Datetime"))
+			self.assertFalse(compare("2024-12-31 12:00:01+00:00", "between", utc_offset_bounds, "Datetime"))
 
 	def test_is_operator(self):
 		"""Test 'is' operator for checking if values are set or not set."""
@@ -650,6 +678,43 @@ class TestHTMLUtils(IntegrationTestCase):
 		# a payload at a realistic depth is still walked, not treated as one blob
 		nested_doc = json.dumps({"doc": {"items": [{"description": '<div class="x"><p>hi</p></div>'}]}})
 		self.assertEqual(sanitize_html_payload(nested_doc), nested_doc)
+
+	def test_sanitize_html_data_uri(self):
+		from frappe.utils.html_utils import sanitize_html, sanitize_html_payload
+
+		png = '<img src="data:image/png;base64,iVBORw0KGgo=">'
+		self.assertEqual(sanitize_html(png), png)
+		named = '<img src="data:image/png;filename=a.png;base64,iVBORw0KGgo=">'
+		self.assertEqual(sanitize_html(named), named)
+		payload = json.dumps({"description": f"<p>{png}</p>"})
+		self.assertEqual(sanitize_html_payload(payload), payload)
+
+		for unsafe in (
+			'<img src="data:image/svg+xml;base64,PHN2Zz4=">',
+			'<img src="data:text/html;base64,PHNjcmlwdD4=">',
+			'<img src="data:image/png;filename=a.exe;base64,iVBORw0KGgo=">',
+			'<img src="data:image/png;charset=x;base64,iVBORw0KGgo=">',
+			'<img src="data:image/png,<svg onload=alert(1)>">',
+			'<img src="&#100;ata:text/html,x">',
+			'<img srcset="data:image/png;base64,iVBORw0KGgo= 1x">',
+			'<a href="data:image/png;base64,iVBORw0KGgo=">x</a>',
+			'<a href="data:text/html,<script>alert(1)</script>">x</a>',
+			'<iframe src="data:text/html,<script>alert(1)</script>"></iframe>',
+		):
+			self.assertNotIn("data:", sanitize_html(unsafe).lower(), unsafe)
+
+		for unsafe in (
+			'<a href="da\tta:text/html,<script>alert(1)</script>">x</a>',
+			'<a href="da&#9;ta:text/html,x">x</a>',
+			'<a href="d\nata:text/html,x">x</a>',
+			'<a href="\x01data:text/html,x">x</a>',
+			'<img src="data\t:image/svg+xml;base64,PHN2Zz4=">',
+		):
+			self.assertNotIn("href", sanitize_html(unsafe), unsafe)
+			self.assertNotIn("src", sanitize_html(unsafe), unsafe)
+
+		for text in ('<img src="/a.png" alt="Data: sales chart">', '<span title="data: x">s</span>'):
+			self.assertEqual(sanitize_html(text), text)
 
 	def test_sanitize_svg(self):
 		from frappe.utils.html_utils import sanitize_svg
@@ -2200,6 +2265,77 @@ class TestTBSanitization(IntegrationTestCase):
 		self.assertNotIn("sk_live_should_not_leak", traceback)
 		self.assertIn("val", traceback)  # the unrelated "other" key must survive
 
+	def test_sanitization_masks_keys_of_nested_dicts(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		try:
+			kwargs = {"headers": {"Authorization": "Token super-secret-value"}}  # noqa: F841
+			raise Exception
+		except Exception:
+			with patch.dict(frappe.conf, {"developer_mode": 1}):
+				traceback = frappe.get_traceback(with_context=True)
+
+		self.assertIn("kwargs =", traceback)
+		self.assertNotIn("super-secret-value", traceback)
+
+	def test_sanitization_masks_urlencoded_string_secrets(self):
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		try:
+			body = (  # noqa: F841
+				"redirect_uri=https://example.com/cb?token=nested-secret"
+				"&grant_type=refresh_token&client_id=public-client"
+				"&client_secret=super-secret-client&refresh_token=super-secret-refresh"
+			)
+			url = (  # noqa: F841
+				"https://example.com/cb?access_token=super-secret-access"
+				"&%74oken=encoded-secret&password=part-one?part-two&state=ok#id_token=super-secret-fragment"
+			)
+			raise Exception
+		except Exception:
+			with patch.dict(frappe.conf, {"developer_mode": 1}):
+				traceback = frappe.get_traceback(with_context=True)
+
+		self.assertNotIn("nested-secret", traceback)
+		self.assertNotIn("super-secret-client", traceback)
+		self.assertNotIn("super-secret-refresh", traceback)
+		self.assertNotIn("super-secret-access", traceback)
+		self.assertNotIn("encoded-secret", traceback)
+		self.assertNotIn("part-one", traceback)
+		self.assertNotIn("part-two", traceback)
+		self.assertNotIn("super-secret-fragment", traceback)
+		self.assertIn("grant_type=refresh_token", traceback)
+		self.assertIn("client_id=public-client", traceback)
+		self.assertIn("state=ok", traceback)
+
+	def test_sanitization_masks_mapping_subclasses(self):
+		from oauthlib.oauth2.rfc6749.tokens import OAuth2Token
+		from requests.structures import CaseInsensitiveDict
+
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user("test@example.com")
+		try:
+			data = OAuth2Token(  # noqa: F841
+				{
+					"access_token": "super-secret-access",
+					"refresh_token": "super-secret-refresh",
+					"scope": "openid",
+				}
+			)
+			headers = CaseInsensitiveDict(  # noqa: F841
+				{"Authorization": "Bearer super-secret-bearer", "Accept": "application/json"}
+			)
+			raise Exception
+		except Exception:
+			with patch.dict(frappe.conf, {"developer_mode": 1}):
+				traceback = frappe.get_traceback(with_context=True)
+
+		self.assertNotIn("super-secret-access", traceback)
+		self.assertNotIn("super-secret-refresh", traceback)
+		self.assertNotIn("super-secret-bearer", traceback)
+		self.assertIn("openid", traceback)
+		self.assertIn("application/json", traceback)
+
 	def test_sanitization_is_case_insensitive(self):
 		try:
 			PASSWORD = "should_be_masked_now"  # noqa: F841
@@ -2691,7 +2827,8 @@ class TestAddUserInfo(IntegrationTestCase):
 			legacy = frappe.new_doc(
 				"User", email=f"legacy_{other.email}", first_name="Legacy", send_welcome_email=0
 			)
-			legacy.flags.skip_email_from_name = True
+			# a clash from before v17, which validation refuses now
+			legacy.flags.ignore_validate = True
 			legacy.insert(set_name=other.email)
 			self.addCleanup(legacy.delete, force=True, ignore_permissions=True)
 

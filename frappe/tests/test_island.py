@@ -3,6 +3,7 @@
 from unittest.mock import patch
 
 import frappe
+import frappe.sessions
 from frappe.tests import IntegrationTestCase
 from frappe.utils.island import get_island_assets, get_ui_islands, page_island_name
 
@@ -51,21 +52,23 @@ class TestUiIslandsRegistry(IntegrationTestCase):
 		):
 			self.assertEqual(get_ui_islands(), ["frappe.example"])
 
-	def test_a_page_island_takes_its_app_from_its_name(self):
-		# Framework builds every page island, into framework's own dist, so the
-		# URL names framework whatever app the page belongs to.
+	def test_a_page_island_takes_its_app_from_its_url(self):
 		with self.patch_assets_json(
 			{
-				"frappe.page.one.island.js": "/assets/frappe/dist/page-island/one.js",
-				"nosuchapp.page.two.island.js": "/assets/frappe/dist/page-island/two.js",
+				"frappe.page.one.island.js": "/assets/frappe/dist/island/pages/one.js",
+				"nosuchapp.page.two.island.js": "/assets/nosuchapp/dist/island/pages/two.js",
 			}
 		):
 			self.assertEqual(get_ui_islands(), ["frappe.page.one"])
 
 	def test_the_registry_reaches_the_browser_through_boot(self):
 		# The desk loader resolves island names on the client, so boot must carry them.
-		with patch.object(frappe.local, "request", None, create=True):
+		with (
+			patch("frappe.studio.islands.get_island_assets") as resolve_studio,
+			patch.object(frappe.local, "request", None, create=True),
+		):
 			self.assertIn("ui_islands", frappe.sessions.get())
+		resolve_studio.assert_not_called()
 
 
 class TestPageIslandName(IntegrationTestCase):
